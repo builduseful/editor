@@ -15,7 +15,8 @@ use std::collections::HashMap;
 use editor_core::{
     classify_markdown_line, detect_code_block_at, detect_frontmatter, detect_table_at,
     grapheme_clusters, is_in_markdown_code_fence, parse_inline_spans, parse_table_cells,
-    table_cell_index_at, table_vertical_cell, Document, MdBlockKind, MdCalloutKind,
+    table_cell_index_at, table_vertical_cell, Document, LexState, LineEdit, MdBlockKind,
+    MdCalloutKind,
     MdFrontmatterInfo, MdInlineKind, MdTableAlign, MdTableInfo, MdTableVertical, SearchMatch,
     TokenSpan,
 };
@@ -24,7 +25,8 @@ use editor_platform::{FontMetrics, FontStyle, GlyphRasterizer, PixelRect};
 use crate::atlas::GlyphAtlas;
 use crate::chrome::ImeComposition;
 use crate::code_line::{
-    cluster_cells, draw_code_runs, resolve_styled_code_runs, text_cells, StyledCodeRun,
+    cluster_cells, draw_code_runs, resolve_styled_code_runs, text_cells, wrap_code_rows,
+    StyledCodeRun,
 };
 use crate::painter::Painter;
 use crate::scrollbar::{OverlayScrollbarHit, VerticalOverlayScrollbar};
@@ -37,6 +39,8 @@ const TOP_CANVAS_PAD_PT: f32 = 24.0;
 const BOTTOM_CANVAS_PAD_PT: f32 = 64.0;
 const MAX_LINE_CACHE_ENTRIES: usize = 512;
 const MAX_EXACT_HEIGHT_LINES: usize = 4096;
+/// Lines that may belong to YAML frontmatter (matches the core detector's scan bound).
+const FRONTMATTER_SCAN_LINES: usize = 64;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MarkdownHitKind {
@@ -328,12 +332,16 @@ pub struct MarkdownLiveView {
     /// Cached frontmatter detection for current `doc_gen`.
     frontmatter_doc_gen: u64,
     frontmatter_cache: Option<MdFrontmatterInfo>,
-    /// Cumulative Y height prefix array (`len == total_lines + 1`) for files <= 4,096 lines.
+    /// Resting (caret-independent) height of every line, for files <= 4,096 lines, plus the
+    /// lexer start state each was measured with (to detect fences opening/closing after edits).
+    heights: Vec<f32>,
+    height_states: Vec<LexState>,
+    /// Cumulative Y prefix over `heights` (`len == heights.len() + 1`, starts at the top pad).
     height_prefix: Vec<f32>,
     height_total: f32,
+    /// Document generation `heights` reflects; 0 forces a full rebuild. Geometry changes reset
+    /// it in [`Self::prepare`], so the table itself only tracks text.
     height_doc_gen: u64,
-    height_rect_w: i32,
-    height_font_q: u32,
     /// Reused token scratch for syntax-highlighted fenced code blocks.
     code_tokens_scratch: Vec<TokenSpan>,
     /// Reused styled code-run scratch (zero per-line heap allocation).
@@ -376,11 +384,11 @@ impl MarkdownLiveView {
             cache_tab_width: 0,
             frontmatter_doc_gen: 0,
             frontmatter_cache: None,
+            heights: Vec::new(),
+            height_states: Vec::new(),
             height_prefix: Vec::new(),
             height_total: 0.0,
             height_doc_gen: 0,
-            height_rect_w: 0,
-            height_font_q: 0,
             code_tokens_scratch: Vec::new(),
             code_runs_scratch: Vec::new(),
             code_wrap: true,
@@ -397,9 +405,8 @@ impl MarkdownLiveView {
     pub fn reset(&mut self) {
         self.line_cache.clear();
         self.cache_doc_gen = 0;
-        self.height_prefix.clear();
+        self.clear_heights();
         self.height_total = 0.0;
-        self.height_doc_gen = 0;
         self.frontmatter_doc_gen = 0;
         self.frontmatter_cache = None;
         self.code_scroll_x.clear();
@@ -423,16 +430,23 @@ impl MarkdownLiveView {
     pub fn clear_caches(&mut self) {
         self.line_cache.clear();
         self.line_cache.shrink_to_fit();
-        self.height_prefix.clear();
+        self.clear_heights();
+        self.heights.shrink_to_fit();
+        self.height_states.shrink_to_fit();
         self.height_prefix.shrink_to_fit();
+    }
+
+    fn clear_heights(&mut self) {
+        self.heights.clear();
+        self.height_states.clear();
+        self.height_prefix.clear();
         self.height_doc_gen = 0;
     }
 
     /// Invalidate layout & cumulative heights after a view-only change (e.g. code wrap).
     fn invalidate_layout_only(&mut self) {
         self.line_cache.clear();
-        self.height_prefix.clear();
-        self.height_doc_gen = 0;
+        self.clear_heights();
     }
 
     /// Whether fenced code blocks soft-wrap (`true`) or scroll horizontally (`false`).
@@ -596,11 +610,13 @@ impl MarkdownLiveView {
         self.bind_document(doc);
         let geom = Self::compute_geometry(rect, viewport, scale, atlas, rasterizer);
         let font_q = (geom.body_px * 4.0).round() as u32;
-        if self.cache_doc_gen != doc.generation()
-            || self.cache_rect_w != rect.w
+        let geometry_changed = self.cache_rect_w != rect.w
             || self.cache_font_q != font_q
-            || self.cache_tab_width != geom.tab_width
-        {
+            || self.cache_tab_width != geom.tab_width;
+        if geometry_changed {
+            self.clear_heights();
+        }
+        if geometry_changed || self.cache_doc_gen != doc.generation() {
             self.line_cache.clear();
             self.cache_doc_gen = doc.generation();
             self.cache_rect_w = rect.w;
@@ -714,8 +730,8 @@ impl MarkdownLiveView {
             is_focused_pane,
         );
 
-        // Frontmatter check (only lines 0..64 ever need this).
-        let fm = if line_idx < 64 {
+        // Frontmatter check (only the first few lines can ever be frontmatter).
+        let fm = if line_idx < FRONTMATTER_SCAN_LINES {
             self.frontmatter_for(doc)
         } else {
             None
@@ -1965,35 +1981,33 @@ impl MarkdownLiveView {
             });
         };
 
-        let mut rows = Vec::new();
-        let mut cur_runs = Vec::new();
-        let mut row_start = 0usize;
-        let mut col = 0usize;
-        for seg in &runs_scratch {
-            let mut run_s = seg.byte_start;
-            let mut run_col = col;
-            for (rel, cluster) in grapheme_clusters(&line[seg.byte_start..seg.byte_end]) {
-                let abs = seg.byte_start + rel;
-                let mut cells = cluster_cells(cluster, col, tab_width);
-                if wrap_lines && col > 0 && col + cells > max_cols {
-                    if abs > run_s {
-                        cur_runs.push(make_run(seg, run_s, abs, run_col, col - run_col));
-                    }
-                    push_row(&mut rows, std::mem::take(&mut cur_runs), row_start, abs);
-                    row_start = abs;
-                    col = 0;
-                    run_s = abs;
-                    run_col = 0;
-                    cells = cluster_cells(cluster, 0, tab_width);
+        // Row boundaries come from the shared code wrap rule (identical to the Source view);
+        // each row then takes the slices of the styled runs it covers.
+        let mut bounds: Vec<(usize, usize)> = Vec::new();
+        if wrap_lines {
+            wrap_code_rows(line, max_cols, tab_width, |s, e, _| bounds.push((s, e)));
+        } else {
+            bounds.push((0, line.len()));
+        }
+        let mut rows = Vec::with_capacity(bounds.len());
+        let mut seg_i = 0usize;
+        for &(row_s, row_e) in &bounds {
+            let mut runs = Vec::new();
+            let mut col = 0usize;
+            while seg_i < runs_scratch.len() && runs_scratch[seg_i].byte_end <= row_s {
+                seg_i += 1;
+            }
+            for seg in runs_scratch[seg_i..].iter().take_while(|seg| seg.byte_start < row_e) {
+                let (s, e) = (seg.byte_start.max(row_s), seg.byte_end.min(row_e));
+                if e > s {
+                    let cols = text_cells(&line[s..e], col, tab_width);
+                    runs.push(make_run(seg, s, e, col, cols));
+                    col += cols;
                 }
-                col += cells;
             }
-            if seg.byte_end > run_s {
-                cur_runs.push(make_run(seg, run_s, seg.byte_end, run_col, col - run_col));
-            }
+            push_row(&mut rows, runs, row_s, row_e);
         }
         self.code_runs_scratch = runs_scratch;
-        push_row(&mut rows, cur_runs, row_start, line.len());
 
         let total_rows_h = rows.len() as f32 * row_h;
         LaidOutLine {
@@ -2272,40 +2286,83 @@ impl MarkdownLiveView {
         rasterizer: &mut dyn GlyphRasterizer,
     ) {
         let total_lines = doc.editable_line_count().max(1);
-        let font_q = (geom.body_px * 4.0).round() as u32;
         if total_lines > MAX_EXACT_HEIGHT_LINES {
-            self.height_prefix.clear();
+            self.clear_heights();
             self.height_total = total_lines as f32 * geom.body_line_h
                 + px(TOP_CANVAS_PAD_PT + BOTTOM_CANVAS_PAD_PT, geom.scale) as f32;
             return;
         }
         let doc_gen = doc.generation();
-        if self.height_doc_gen == doc_gen
-            && self.height_rect_w == geom.rect.w
-            && self.height_font_q == font_q
-            && self.height_prefix.len() == total_lines + 1
-        {
+        if self.height_doc_gen == doc_gen && self.heights.len() == total_lines {
             return;
         }
-
         doc.prepare_syntax_to(total_lines);
-        let mut prefix = std::mem::take(&mut self.height_prefix);
-        prefix.clear();
-        prefix.reserve(total_lines + 1);
+
+        // After plain edits, re-measure only the touched lines; anything else rebuilds.
+        let dirty = (self.height_doc_gen != 0)
+            .then(|| doc.line_edits_since(self.height_doc_gen))
+            .flatten()
+            .and_then(|edits| splice_line_edits(&mut self.heights, &mut self.height_states, edits))
+            .filter(|_| self.heights.len() == total_lines);
+        let (lo, hi) = dirty.unwrap_or_else(|| {
+            self.heights.clear();
+            self.heights.resize(total_lines, 0.0);
+            self.height_states.clear();
+            self.height_states.resize(total_lines, LexState::NORMAL);
+            (0, total_lines)
+        });
+        self.remeasure_heights(doc, lo, hi, geom, theme, atlas, rasterizer);
+
         let top_canvas = px(TOP_CANVAS_PAD_PT, geom.scale) as f32;
-        prefix.push(top_canvas);
+        self.height_prefix.clear();
+        self.height_prefix.reserve(total_lines + 1);
         let mut acc = top_canvas;
-        for l in 0..total_lines {
-            acc += self
-                .layout_line(doc, l, geom, 0, 0, &[], false, theme, atlas, rasterizer)
-                .total_height;
-            prefix.push(acc);
+        self.height_prefix.push(acc);
+        for &h in &self.heights {
+            acc += h;
+            self.height_prefix.push(acc);
         }
-        self.height_prefix = prefix;
         self.height_total = acc + px(BOTTOM_CANVAS_PAD_PT, geom.scale) as f32;
         self.height_doc_gen = doc_gen;
-        self.height_rect_w = geom.rect.w;
-        self.height_font_q = font_q;
+    }
+
+    /// Re-measure the resting heights of lines `[lo, hi)`, widened to every line whose layout
+    /// can depend on them: the frontmatter window, contiguous table / quote rows on either
+    /// side, and onward until the lexer start state matches what it was (so opening or closing
+    /// a fence re-measures exactly the lines it re-classifies).
+    #[allow(clippy::too_many_arguments)]
+    fn remeasure_heights(
+        &mut self,
+        doc: &mut Document,
+        lo: usize,
+        hi: usize,
+        geom: ColumnGeometry,
+        theme: &Theme,
+        atlas: &mut GlyphAtlas,
+        rasterizer: &mut dyn GlyphRasterizer,
+    ) {
+        let total = self.heights.len();
+        let (mut lo, mut hi) = (lo.min(total), hi.min(total));
+        if lo < FRONTMATTER_SCAN_LINES {
+            lo = 0;
+            hi = hi.max(FRONTMATTER_SCAN_LINES.min(total));
+        }
+        while lo > 0 && joins_neighbours(doc, lo - 1) {
+            lo -= 1;
+        }
+        let mut prev_joins = false;
+        for l in lo..total {
+            let state = doc.line_syntax_start_state(l);
+            let joins = joins_neighbours(doc, l);
+            if l >= hi && state == self.height_states[l] && !(joins && (prev_joins || l == hi)) {
+                break;
+            }
+            self.height_states[l] = state;
+            self.heights[l] = self
+                .layout_line(doc, l, geom, 0, 0, &[], false, theme, atlas, rasterizer)
+                .total_height;
+            prev_joins = joins;
+        }
     }
 
     fn current_scroll_y(&self, viewport: &Viewport, geom: ColumnGeometry) -> f32 {
@@ -3499,6 +3556,41 @@ fn compute_table_col_widths(
     widths
 }
 
+/// Apply journaled line `edits` to the per-line height tables, leaving placeholder entries for
+/// the edited lines. Returns the dirty span `[lo, hi)` in post-edit coordinates, or `None` when
+/// the edits do not fit the tables (the caller then rebuilds).
+fn splice_line_edits(
+    heights: &mut Vec<f32>,
+    states: &mut Vec<LexState>,
+    edits: &[LineEdit],
+) -> Option<(usize, usize)> {
+    let mut dirty: Option<(usize, usize)> = None;
+    for e in edits {
+        let old_end = e.first.checked_add(e.old_lines)?;
+        if old_end > heights.len() {
+            return None;
+        }
+        heights.splice(e.first..old_end, std::iter::repeat_n(0.0, e.new_lines));
+        states.splice(e.first..old_end, std::iter::repeat_n(LexState::NORMAL, e.new_lines));
+        let new_end = e.first + e.new_lines;
+        dirty = Some(match dirty {
+            None => (e.first, new_end),
+            Some((lo, hi)) => {
+                let hi = if hi >= old_end { hi - e.old_lines + e.new_lines } else { hi };
+                (lo.min(e.first), hi.max(new_end))
+            }
+        });
+    }
+    Some(dirty.unwrap_or((0, 0)))
+}
+
+/// Whether `line`'s layout can depend on its neighbours' text: table rows (column widths and
+/// the separator) and blockquote rows (callout headers). Deliberately loose: a false positive
+/// only re-measures a line that didn't need it.
+fn joins_neighbours(doc: &mut Document, line: usize) -> bool {
+    doc.line_content(line).is_some_and(|t| t.contains('|') || t.trim_start().starts_with('>'))
+}
+
 fn detect_enclosing_callout(doc: &mut Document, line_idx: usize) -> Option<MdCalloutKind> {
     let min_l = line_idx.saturating_sub(24);
     let mut l = line_idx;
@@ -4626,4 +4718,178 @@ fn snap_char_boundary(s: &str, mut byte: usize) -> usize {
         byte -= 1;
     }
     byte
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use editor_platform::BuiltinBitmapRasterizer;
+
+    /// Tiny deterministic PRNG (no external crates).
+    struct Rng(u64);
+    impl Rng {
+        fn next(&mut self, n: usize) -> usize {
+            self.0 = self.0.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            ((self.0 >> 33) as usize) % n.max(1)
+        }
+    }
+
+    const SEED_DOC: &str = "---\ntitle: T\ntags: a\n---\n\n# Head\n\nPara with **bold** and `code` that is long enough to wrap across the narrow column width here.\n\n\
+> [!NOTE]\n> callout body\n> more\n\n| A | B |\n| --- | :-: |\n| 1 | 2 |\n| long cell text that wraps | x |\n\n\
+```rust\nfn main() {\n    let s = \"a very long string literal that should wrap when code wrap is enabled\";\n}\n```\n\n- [ ] task\n- item\n\n~~~\ntilde\n~~~\n\nEnd\n";
+
+    /// Fragments that open/close/split every block kind the height table depends on.
+    const FRAGMENTS: &[&str] = &[
+        "x", " ", "\n", "\n\n", "```", "```rust\n", "~~~", "|", "| a | b |\n", "| --- | --- |\n", "> ", "> [!TIP]\n",
+        "---\n", "---", "# ", "- [ ] ", "**", "`", "\t", "界", "🚀", "word word word word word word word word ",
+    ];
+
+    fn heights_of(
+        view: &mut MarkdownLiveView,
+        doc: &mut Document,
+        rect: PixelRect,
+        vp: &Viewport,
+        atlas: &mut GlyphAtlas,
+        raster: &mut BuiltinBitmapRasterizer,
+    ) -> (Vec<f32>, Vec<f32>, f32) {
+        let theme = Theme::light();
+        let geom = view.prepare(doc, rect, vp, 2.0, atlas, raster);
+        view.sync_height_table(doc, geom, &theme, atlas, raster);
+        (view.heights.clone(), view.height_prefix.clone(), view.height_total)
+    }
+
+    fn assert_incremental_matches_full(text: &str, edits: &[(&str, &str)]) {
+        let mut atlas = GlyphAtlas::new();
+        let mut raster = BuiltinBitmapRasterizer;
+        let vp = Viewport::new();
+        let rect = PixelRect { x: 0, y: 0, w: 600, h: 600 };
+        let mut doc = Document::from_str(text, Some("t.md".into()));
+        let mut view = MarkdownLiveView::new();
+        heights_of(&mut view, &mut doc, rect, &vp, &mut atlas, &mut raster);
+        for (i, (find, replace)) in edits.iter().enumerate() {
+            let len = doc.len_bytes() as usize;
+            let cur = String::from_utf8(doc.read_range(0, len)).unwrap();
+            let at = cur.find(find).unwrap_or_else(|| panic!("edit {i}: {find:?} not found"));
+            doc.edit(at as u64, find.len() as u64, replace, i as u64, false).unwrap();
+            let incremental = heights_of(&mut view, &mut doc, rect, &vp, &mut atlas, &mut raster);
+            let full = heights_of(&mut MarkdownLiveView::new(), &mut doc, rect, &vp, &mut atlas, &mut raster);
+            assert_eq!(incremental.0, full.0, "edit {i} ({find:?} -> {replace:?})");
+            assert_eq!(incremental.2, full.2, "edit {i}: total");
+        }
+    }
+
+    /// Edits whose effect reaches lines they never touched: a table's separator or one cell
+    /// re-lays out the whole table; a callout header restyles the quote below it; a fence
+    /// re-classifies everything after it.
+    #[test]
+    fn incremental_heights_follow_block_context_beyond_the_edited_line() {
+        let pad = "Intro line\n".repeat(70);
+        let table = format!(
+            "{pad}\n| Name | Notes |\n| --- | --- |\n| a | short |\n| b | short |\n\nAfter\n"
+        );
+        // Removing the separator turns every row back into a paragraph (rows above and below).
+        assert_incremental_matches_full(&table, &[("| --- | --- |\n", "")]);
+        // A long header cell widens its column, re-wrapping cells in other rows.
+        let long = "an extremely long header cell that takes up most of the column width ".repeat(2);
+        assert_incremental_matches_full(&table, &[("| Name |", &format!("| {long} |"))]);
+        assert_incremental_matches_full(&table, &[("| b | short |", &format!("| b | {long} |"))]);
+        // Breaking the header row off the table.
+        assert_incremental_matches_full(&table, &[("| Name | Notes |", "Name Notes")]);
+
+        let quote = format!("{pad}\n> [!WARNING]\n> body one\n> body two\n\nAfter\n");
+        assert_incremental_matches_full(&quote, &[("> [!WARNING]", "> plain"), ("> plain", "> [!TIP]")]);
+
+        let fence = format!("{pad}\nText\n\n# Heading\n\n- item\n\n```\nbody\n```\n\nTail **bold**\n");
+        assert_incremental_matches_full(&fence, &[("Text", "```"), ("```\n\n# Heading", "x\n\n# Heading")]);
+
+        let fm = "---\ntitle: x\n---\n\nBody\n";
+        assert_incremental_matches_full(fm, &[("---\nt", "t"), ("title", "---\ntitle")]);
+    }
+
+    /// The incrementally maintained height table must equal a from-scratch rebuild after every
+    /// kind of edit (typing, splitting/joining lines, multi-line deletes, multi-cursor batches,
+    /// undo/redo, fences/tables/quotes/frontmatter opening and closing, width/wrap changes).
+    #[test]
+    fn incremental_heights_match_full_rebuild_under_random_edits() {
+        let mut atlas = GlyphAtlas::new();
+        let mut raster = BuiltinBitmapRasterizer;
+        let vp = Viewport::new();
+        for seed in 1..=24u64 {
+            let mut rng = Rng(seed);
+            let mut doc = Document::from_str(SEED_DOC, Some("t.md".into()));
+            let mut view = MarkdownLiveView::new();
+            let mut rect = PixelRect { x: 0, y: 0, w: 700, h: 600 };
+            heights_of(&mut view, &mut doc, rect, &vp, &mut atlas, &mut raster);
+            for step in 0..250 {
+                let len = doc.len_bytes() as usize;
+                let text = String::from_utf8(doc.read_range(0, len)).unwrap();
+                let boundary = |rng: &mut Rng| {
+                    let mut o = rng.next(len + 1);
+                    while !text.is_char_boundary(o) {
+                        o -= 1;
+                    }
+                    o as u64
+                };
+                match rng.next(12) {
+                    0..=4 => {
+                        let o = boundary(&mut rng);
+                        doc.edit(o, 0, FRAGMENTS[rng.next(FRAGMENTS.len())], step, rng.next(2) == 0).unwrap();
+                    }
+                    5..=6 => {
+                        let a = boundary(&mut rng);
+                        let mut b = (a as usize + rng.next(40)).min(len);
+                        while !text.is_char_boundary(b) {
+                            b += 1;
+                        }
+                        doc.edit(a, b as u64 - a, "", step, false).unwrap();
+                    }
+                    7 => {
+                        let (a, b) = (boundary(&mut rng), boundary(&mut rng));
+                        let (a, b) = (a.min(b), a.max(b));
+                        let edits = if a == b {
+                            vec![(a, 0, "|".to_string())]
+                        } else {
+                            vec![(a, 0, "\n".to_string()), (b, 0, "```\n".to_string())]
+                        };
+                        doc.edit_multi(&edits, step).unwrap();
+                    }
+                    8 => {
+                        doc.undo();
+                    }
+                    9 => {
+                        doc.redo();
+                    }
+                    10 => {
+                        if rng.next(4) == 0 {
+                            rect.w = 500 + rng.next(400) as i32;
+                        } else if rng.next(3) == 0 {
+                            view.toggle_code_wrap();
+                        }
+                    }
+                    _ => {
+                        let o = boundary(&mut rng);
+                        doc.edit(o, 0, "\n", step, false).unwrap();
+                    }
+                }
+                // Several edits between frames (the journal composes them).
+                if rng.next(3) != 0 {
+                    let incremental = heights_of(&mut view, &mut doc, rect, &vp, &mut atlas, &mut raster);
+                    let mut fresh = MarkdownLiveView::new();
+                    fresh.code_wrap = view.code_wrap;
+                    let full = heights_of(&mut fresh, &mut doc, rect, &vp, &mut atlas, &mut raster);
+                    assert_eq!(incremental.0.len(), full.0.len(), "seed {seed} step {step}: line count");
+                    for (l, (a, b)) in incremental.0.iter().zip(&full.0).enumerate() {
+                        assert_eq!(
+                            a,
+                            b,
+                            "seed {seed} step {step}: line {l} {:?}",
+                            doc.line_content(l)
+                        );
+                    }
+                    assert_eq!(incremental.1, full.1, "seed {seed} step {step}: prefix");
+                    assert_eq!(incremental.2, full.2, "seed {seed} step {step}: total");
+                }
+            }
+        }
+    }
 }

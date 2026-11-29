@@ -26,7 +26,7 @@ pub use diff::{
 };
 
 pub use document::{
-    Document, DocumentError, DocumentInfo, Eol, IdentityCheck, SaveMethod, SaveReport,
+    Document, DocumentError, DocumentInfo, Eol, IdentityCheck, LineEdit, SaveMethod, SaveReport,
 };
 pub use grapheme::{
     cluster_cell_width, grapheme_clusters, next_grapheme_boundary, next_word_boundary,

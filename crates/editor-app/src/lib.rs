@@ -5316,8 +5316,15 @@ impl EditorApp {
                 dy_px,
                 x_px,
                 y_px,
-                ..
+                mods,
             } => {
+                // Shift turns a vertical wheel/trackpad gesture sideways. Devices whose OS already
+                // swaps the axes send a horizontal delta and pass through unchanged.
+                let (dx_px, dy_px) = if mods.shift && dx_px == 0.0 {
+                    (dy_px, 0.0)
+                } else {
+                    (dx_px, dy_px)
+                };
                 self.handle_scroll(dx_px, dy_px, x_px, y_px, rasterizer, host);
             }
             InputEvent::ExternalDrag {
@@ -10505,6 +10512,9 @@ impl EditorApp {
     /// table `+ Row` / `+ Col`): refresh derived state without scrolling, so the view stays
     /// exactly where the user clicked.
     fn after_document_mutated_in_place(&mut self, host: &mut dyn PlatformHost) {
+        // A drag selection anchors on offsets captured at mouse-down; once the text changes
+        // under it those offsets are stale, so the gesture ends here.
+        self.dragging_selection = false;
         self.sync_active_buffer_meta();
         if !self.doc.is_dirty()
             && self

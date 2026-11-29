@@ -12,7 +12,7 @@ use editor_platform::{FontMetrics, FontStyle, GlyphRasterizer, PixelRect};
 
 use crate::atlas::GlyphAtlas;
 use crate::chrome::ImeComposition;
-use crate::code_line::cluster_cells;
+use crate::code_line::{cluster_cells, wrap_code_rows};
 use crate::painter::Painter;
 use crate::theme::{px, Theme};
 
@@ -231,51 +231,9 @@ impl Viewport {
         {
             return 1;
         }
-        let mut segs = 0usize;
-        let mut seg_start = 0usize;
-        let mut col_cells = 0usize;
-        let mut last_break_byte: Option<usize> = None;
-
-        for (off, cluster) in grapheme_clusters(text) {
-            let mut cw = cluster_cells(cluster, col_cells, self.tab_width);
-            if col_cells > 0 && col_cells + cw > max_cells {
-                if let Some(brk) = last_break_byte {
-                    if brk > seg_start {
-                        segs += 1;
-                        seg_start = brk;
-                        col_cells = self
-                            .measure_prefix_px(&text[seg_start..off], off - seg_start, 1.0)
-                            .round() as usize;
-                        last_break_byte = None;
-                    } else {
-                        segs += 1;
-                        seg_start = off;
-                        col_cells = 0;
-                        last_break_byte = None;
-                    }
-                } else {
-                    segs += 1;
-                    seg_start = off;
-                    col_cells = 0;
-                }
-                if cluster == "\t" {
-                    cw = self.tab_width - (col_cells % self.tab_width);
-                }
-                if col_cells > 0 && col_cells + cw > max_cells {
-                    segs += 1;
-                    seg_start = off;
-                    col_cells = 0;
-                    if cluster == "\t" {
-                        cw = self.tab_width;
-                    }
-                }
-            }
-            col_cells += cw;
-            if cluster == " " || cluster == "\t" {
-                last_break_byte = Some(off + cluster.len());
-            }
-        }
-        segs + 1
+        let mut rows = 0usize;
+        wrap_code_rows(text, max_cells, self.tab_width, |_, _, _| rows += 1);
+        rows
     }
 
     /// Keep cached visual wrapped line counts in sync with `(doc_gen, text_w, font_px, lines)`.
@@ -923,74 +881,14 @@ impl Viewport {
         if let Some(cached) = self.wrap_cache.get(&line_idx) {
             return cached.clone();
         }
-        let mut segs = Vec::new();
-        let mut seg_start = 0usize;
-        let mut col_cells = 0usize;
-        let mut last_break_byte: Option<usize> = None;
-        let mut last_break_width = 0.0f32;
         let max_cells = (max_w / cell_w).floor().max(4.0) as usize;
-
-        for (off, cluster) in grapheme_clusters(text) {
-            let mut cw = cluster_cells(cluster, col_cells, self.tab_width);
-            if col_cells > 0 && col_cells + cw > max_cells {
-                if let Some(brk) = last_break_byte {
-                    if brk > seg_start {
-                        segs.push(WrappedSegment {
-                            byte_start: seg_start,
-                            byte_end: brk,
-                            width_px: last_break_width,
-                        });
-                        seg_start = brk;
-                        // Recompute cells from `seg_start` to `off`.
-                        col_cells = self
-                            .measure_prefix_px(&text[seg_start..off], off - seg_start, 1.0)
-                            .round() as usize;
-                        last_break_byte = None;
-                    } else {
-                        segs.push(WrappedSegment {
-                            byte_start: seg_start,
-                            byte_end: off,
-                            width_px: col_cells as f32 * cell_w,
-                        });
-                        seg_start = off;
-                        col_cells = 0;
-                        last_break_byte = None;
-                    }
-                } else {
-                    segs.push(WrappedSegment {
-                        byte_start: seg_start,
-                        byte_end: off,
-                        width_px: col_cells as f32 * cell_w,
-                    });
-                    seg_start = off;
-                    col_cells = 0;
-                }
-                if cluster == "\t" {
-                    cw = self.tab_width - (col_cells % self.tab_width);
-                }
-                if col_cells > 0 && col_cells + cw > max_cells {
-                    segs.push(WrappedSegment {
-                        byte_start: seg_start,
-                        byte_end: off,
-                        width_px: col_cells as f32 * cell_w,
-                    });
-                    seg_start = off;
-                    col_cells = 0;
-                    if cluster == "\t" {
-                        cw = self.tab_width;
-                    }
-                }
-            }
-            col_cells += cw;
-            if cluster == " " || cluster == "\t" {
-                last_break_byte = Some(off + cluster.len());
-                last_break_width = col_cells as f32 * cell_w;
-            }
-        }
-        segs.push(WrappedSegment {
-            byte_start: seg_start,
-            byte_end: text.len(),
-            width_px: col_cells as f32 * cell_w,
+        let mut segs = Vec::new();
+        wrap_code_rows(text, max_cells, self.tab_width, |byte_start, byte_end, cells| {
+            segs.push(WrappedSegment {
+                byte_start,
+                byte_end,
+                width_px: cells as f32 * cell_w,
+            })
         });
 
         if segs.len() <= MAX_CACHED_VISUAL_LINES {

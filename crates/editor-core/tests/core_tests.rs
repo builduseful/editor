@@ -1239,3 +1239,45 @@ fn audit_pass2_lazy_edit_regex_replace_diff_cr_and_syntax_states() {
         }
     }
 }
+
+#[test]
+fn line_edit_journal_describes_every_text_change_and_resets_when_it_cannot() {
+    use editor_core::LineEdit;
+    let mut doc = Document::from_str("a\nb\nc\n", None);
+    let g0 = doc.generation();
+    assert_eq!(doc.line_edits_since(g0), Some(&[][..]));
+
+    // In-line typing, a line split, and a multi-line delete.
+    doc.edit(0, 0, "x", 0, true).unwrap();
+    doc.edit(3, 0, "\n", 1, false).unwrap();
+    let g1 = doc.generation();
+    doc.edit(0, 6, "", 2, false).unwrap();
+    let one = |first, old_lines, new_lines| LineEdit { first, old_lines, new_lines };
+    assert_eq!(
+        doc.line_edits_since(g0).unwrap(),
+        &[one(0, 1, 1), one(1, 1, 2), one(0, 4, 1)]
+    );
+    assert_eq!(doc.line_edits_since(g1).unwrap(), &[one(0, 4, 1)]);
+
+    // Undo inverts the recorded op.
+    let g2 = doc.generation();
+    doc.undo().unwrap();
+    assert_eq!(doc.line_edits_since(g2).unwrap(), &[one(0, 1, 4)]);
+
+    // Multi-cursor edits are journaled in application order (back to front).
+    let g3 = doc.generation();
+    doc.edit_multi(&[(0, 0, "1".into()), (3, 0, "2\n".into())], 3).unwrap();
+    assert_eq!(doc.line_edits_since(g3).unwrap(), &[one(1, 1, 2), one(0, 1, 1)]);
+
+    // Untracked changes and journal overflow force consumers to rebuild.
+    let g4 = doc.generation();
+    for i in 0..400 {
+        doc.edit(0, 0, "z", 10 + i, false).unwrap();
+    }
+    assert!(doc.line_edits_since(g4).is_none());
+    let g5 = doc.generation();
+    doc.edit(0, 0, "z", 1000, false).unwrap();
+    assert_eq!(doc.line_edits_since(g5).unwrap().len(), 1);
+    doc.set_language(editor_core::Language::from_path(Some(std::path::Path::new("x.rs"))));
+    assert!(doc.line_edits_since(g5).is_none());
+}

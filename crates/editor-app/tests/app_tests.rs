@@ -7891,3 +7891,181 @@ fn markdown_live_preview_checkbox_code_actions_and_table_editing() {
     click(&mut app, &mut raster, &mut clip, &mut host, pt);
     assert_eq!(app.doc.line_content(header + 3).as_deref(), Some("|  |  |  |"));
 }
+
+/// Deterministic fuzz of Markdown Live Preview: random typing (Markdown syntax-heavy), navigation,
+/// table keys, clicks, drags, scrolls, undo/redo, wrap toggles and view-mode flips must never
+/// panic, and the caret must always stay a valid offset inside the document.
+#[test]
+fn markdown_live_preview_fuzz_never_panics_and_keeps_caret_valid() {
+    use editor_app::OpenMode;
+    use std::path::Path;
+
+    let seed_doc = "---\ntitle: Fuzz\n---\n\n# Heading **bold**\n\nPara with *em*, `code`, \\*esc\\*, [link](x.md) and 🚀 emoji.\n\n\
+- [ ] task\n  - nested bullet\n1. one\n2. two\n\n> [!WARNING]\n> careful\n\n| A | B |\n| :-- | --: |\n| 1 | `x | y` |\n\n\
+```rust\nfn main() {\n\tlet s = \"long line long line long line long line long line long line long line\";\n}\n```\n\n---\n\nEnd.\n";
+    let alphabet: Vec<&str> = vec![
+        "a", "b", " ", "#", "*", "_", "`", "|", "-", "[", "]", "(", ")", ">", "!", "\\", "~", "1", ".", "界", "🚀", "x",
+    ];
+
+    for seed in [1u64, 7, 42, 1234] {
+        let fs = Arc::new(MemoryFileSystem::new());
+        fs.add_file("/ws/f.md", seed_doc.as_bytes().to_vec());
+        let mut app = EditorApp::new(fs.clone(), 900, 700, 2.0);
+        let mut raster = BuiltinBitmapRasterizer;
+        let mut clip = MemoryClipboard::new();
+        let mut host = HeadlessHost::new();
+        app.open_file_with_mode(Path::new("/ws/f.md"), OpenMode::Keep, &mut host)
+            .unwrap();
+        app.render(&mut raster);
+
+        let mut rng = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        let mut next = |n: u64| {
+            rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (rng >> 33) % n.max(1)
+        };
+        let mut log: Vec<String> = Vec::new();
+        for step in 0..1500 {
+            let vp = app.layout.viewport;
+            let x = (vp.x + (next(vp.w as u64) as i32)) as f32;
+            let y = (vp.y + (next(vp.h as u64) as i32)) as f32;
+            let none = Modifiers::NONE;
+            let shift = Modifiers { shift: true, ..Modifiers::NONE };
+            let ev = match next(20) {
+                0..=6 => {
+                    let t = alphabet[next(alphabet.len() as u64) as usize];
+                    InputEvent::KeyDown { key: Key::Char(t.chars().next().unwrap()), mods: none, text: Some(t.to_string()) }
+                }
+                7 => InputEvent::KeyDown { key: Key::Enter, mods: none, text: None },
+                8 => InputEvent::KeyDown { key: Key::Backspace, mods: none, text: None },
+                9 => InputEvent::KeyDown { key: Key::Tab, mods: if next(2) == 0 { none } else { shift }, text: None },
+                10 => InputEvent::KeyDown { key: [Key::Up, Key::Down, Key::Left, Key::Right, Key::Home, Key::End][next(6) as usize], mods: if next(4) == 0 { shift } else { none }, text: None },
+                11 | 12 => InputEvent::MouseDown { x_px: x, y_px: y, button: MouseButton::Left, click_count: 1 + next(3) as u8, mods: none },
+                13 => InputEvent::MouseMove { x_px: x, y_px: y, mods: none },
+                14 => InputEvent::MouseUp { x_px: x, y_px: y, button: MouseButton::Left, mods: none },
+                15 => InputEvent::Scroll { dx_px: (next(200) as f32) - 100.0, dy_px: (next(600) as f32) - 300.0, x_px: x, y_px: y, mods: none },
+                16 => InputEvent::Command(if next(2) == 0 { AppCommand::Undo } else { AppCommand::Redo }),
+                17 => InputEvent::KeyDown { key: Key::Delete, mods: none, text: None },
+                18 if next(10) == 0 => InputEvent::Command(AppCommand::ToggleViewMode),
+                _ => InputEvent::KeyDown { key: Key::PageDown, mods: none, text: None },
+            };
+            log.push(format!("{ev:?} | caret {} anchor {} len {}", app.caret, app.anchor, app.doc.len_bytes()));
+            app.handle_event(ev, &mut raster, &mut clip, &mut host);
+            app.render(&mut raster);
+            let len = app.doc.len_bytes();
+            assert!(
+                app.caret <= len && app.anchor <= len,
+                "seed {seed} step {step}: caret {} anchor {} len {len}\n{}",
+                app.caret,
+                app.anchor,
+                log[log.len().saturating_sub(6)..].join("\n")
+            );
+            let (cl, col) = app.doc.byte_to_line_col(app.caret);
+            let text = app.doc.line_content(cl).unwrap_or_default();
+            assert!(text.is_char_boundary(col.min(text.len())), "seed {seed} step {step}: caret splits a char");
+        }
+        if !app.is_markdown_live_active() {
+            app.handle_event(InputEvent::Command(AppCommand::ToggleViewMode), &mut raster, &mut clip, &mut host);
+            app.render(&mut raster);
+        }
+    }
+}
+
+
+/// Shift + a vertical wheel/trackpad gesture scrolls sideways; a gesture the OS already turned
+/// horizontal passes through unchanged (and is never swapped back).
+#[test]
+fn shift_scroll_scrolls_horizontally() {
+    use std::path::Path;
+    let fs = Arc::new(MemoryFileSystem::new());
+    let long = format!("{}\nshort\n", "x".repeat(2000));
+    fs.add_file("/ws/long.txt", long.into_bytes());
+    let mut app = EditorApp::new(fs.clone(), 900, 600, 2.0);
+    let mut raster = BuiltinBitmapRasterizer;
+    let mut clip = MemoryClipboard::new();
+    let mut host = HeadlessHost::new();
+    app.open_file(Path::new("/ws/long.txt"), &mut host).unwrap();
+    app.render(&mut raster);
+    if app.viewport.word_wrap {
+        app.handle_event(InputEvent::Command(AppCommand::ToggleWrap), &mut raster, &mut clip, &mut host);
+        app.render(&mut raster);
+    }
+    assert!(!app.viewport.word_wrap);
+    let vp = app.layout.viewport;
+    let (x, y) = ((vp.x + vp.w / 2) as f32, (vp.y + vp.h / 2) as f32);
+    let shift = Modifiers { shift: true, ..Modifiers::NONE };
+    let scroll = |app: &mut EditorApp, clip: &mut MemoryClipboard, host: &mut HeadlessHost, dx, dy, mods| {
+        app.handle_event(InputEvent::Scroll { dx_px: dx, dy_px: dy, x_px: x, y_px: y, mods }, &mut BuiltinBitmapRasterizer, clip, host);
+    };
+
+    scroll(&mut app, &mut clip, &mut host, 0.0, 120.0, shift);
+    assert_eq!(app.viewport.scroll_x_px, 120.0);
+    assert_eq!(app.viewport.scroll_top_line, 0);
+    assert_eq!(app.viewport.scroll_sub_y_px, 0.0);
+
+    // Already-horizontal (OS-swapped) deltas are left alone.
+    scroll(&mut app, &mut clip, &mut host, 30.0, 0.0, shift);
+    assert_eq!(app.viewport.scroll_x_px, 150.0);
+
+    // Without Shift a vertical gesture stays vertical.
+    scroll(&mut app, &mut clip, &mut host, 0.0, -60.0, Modifiers::NONE);
+    assert_eq!(app.viewport.scroll_x_px, 150.0);
+    let _ = raster;
+}
+
+/// Shift + vertical scroll pans an unwrapped Markdown code block under the pointer.
+#[test]
+fn shift_scroll_pans_unwrapped_markdown_code_block() {
+    use editor_app::OpenMode;
+    use editor_render::{MarkdownHitKind, SpecializedView};
+    use std::path::Path;
+
+    let md = format!("# Code\n\n```text\n{}\n```\n", "abcdefghij".repeat(60));
+    let fs = Arc::new(MemoryFileSystem::new());
+    fs.add_file("/ws/code.md", md.into_bytes());
+    let mut app = EditorApp::new(fs.clone(), 900, 600, 1.0);
+    let mut raster = BuiltinBitmapRasterizer;
+    let mut clip = MemoryClipboard::new();
+    let mut host = HeadlessHost::new();
+    app.open_file_with_mode(Path::new("/ws/code.md"), OpenMode::Keep, &mut host).unwrap();
+    app.render(&mut raster);
+
+    // Turn code wrap off with the block's own header control.
+    let r = match app.specialized_view {
+        Some(SpecializedView::Markdown(ref md)) => md
+            .interactive_control_rect(MarkdownHitKind::CodeToggleWrap { open_line: 2 })
+            .expect("wrap control painted"),
+        _ => panic!("live preview expected"),
+    };
+    let (cx, cy) = ((r.x + r.w / 2) as f32, (r.y + r.h / 2) as f32);
+    app.handle_event(InputEvent::MouseDown { x_px: cx, y_px: cy, button: MouseButton::Left, click_count: 1, mods: Modifiers::NONE }, &mut raster, &mut clip, &mut host);
+    app.handle_event(InputEvent::MouseUp { x_px: cx, y_px: cy, button: MouseButton::Left, mods: Modifiers::NONE }, &mut raster, &mut clip, &mut host);
+    app.render(&mut raster);
+
+    // A point inside the long code line: click it before and after Shift+scroll.
+    let vp = app.layout.viewport;
+    let x = (vp.x + vp.w / 2) as f32;
+    let code_y = (0..vp.h)
+        .map(|dy| (vp.y + dy) as f32)
+        .find(|&y| {
+            let Some(SpecializedView::Markdown(ref md)) = app.specialized_view else { return false };
+            md.interactive_control_rect(MarkdownHitKind::CodeToggleWrap { open_line: 2 })
+                .is_some_and(|r| y > (r.y + r.h + 12) as f32)
+        })
+        .expect("a y below the code header");
+    let click_col = |app: &mut EditorApp, raster: &mut BuiltinBitmapRasterizer, clip: &mut MemoryClipboard, host: &mut HeadlessHost| {
+        app.handle_event(InputEvent::MouseDown { x_px: x, y_px: code_y, button: MouseButton::Left, click_count: 1, mods: Modifiers::NONE }, raster, clip, host);
+        app.handle_event(InputEvent::MouseUp { x_px: x, y_px: code_y, button: MouseButton::Left, mods: Modifiers::NONE }, raster, clip, host);
+        app.render(raster);
+        app.doc.byte_to_line_col(app.caret)
+    };
+    let (line_before, col_before) = click_col(&mut app, &mut raster, &mut clip, &mut host);
+    assert_eq!(line_before, 3, "click should land in the code body");
+    let (top, sub) = (app.viewport.scroll_top_line, app.viewport.scroll_sub_y_px);
+    let shift = Modifiers { shift: true, ..Modifiers::NONE };
+    app.handle_event(InputEvent::Scroll { dx_px: 0.0, dy_px: 200.0, x_px: x, y_px: code_y, mods: shift }, &mut raster, &mut clip, &mut host);
+    app.render(&mut raster);
+    assert_eq!((app.viewport.scroll_top_line, app.viewport.scroll_sub_y_px), (top, sub), "Shift+scroll must not scroll vertically");
+    let (line_after, col_after) = click_col(&mut app, &mut raster, &mut clip, &mut host);
+    assert_eq!(line_after, 3);
+    assert!(col_after > col_before + 10, "code block should have panned: {col_before} -> {col_after}");
+}

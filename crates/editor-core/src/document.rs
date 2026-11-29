@@ -32,6 +32,82 @@ fn next_stamp() -> u64 {
     NEXT_STAMP.fetch_add(1, Ordering::Relaxed)
 }
 
+/// One line-level text change: lines `[first, first + old_lines)` were replaced by
+/// `[first, first + new_lines)`. Both counts are at least 1 (an edit inside a single line is
+/// `old_lines == new_lines == 1`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LineEdit {
+    pub first: usize,
+    pub old_lines: usize,
+    pub new_lines: usize,
+}
+
+impl LineEdit {
+    fn replacing(first: usize, removed: &[u8], inserted: &[u8]) -> Self {
+        let lines = |b: &[u8]| 1 + b.iter().filter(|&&c| c == b'\n').count();
+        Self {
+            first,
+            old_lines: lines(removed),
+            new_lines: lines(inserted),
+        }
+    }
+}
+
+/// Bounded journal of recent [`LineEdit`]s, letting per-line derived tables (Markdown Live
+/// Preview heights) update just the touched lines instead of rebuilding after every keystroke.
+/// Anything the journal cannot describe (reloads, language changes, huge batches) simply resets
+/// it, and consumers fall back to a full rebuild.
+#[derive(Debug)]
+struct LineJournal {
+    /// Generation produced by each edit in `edits` (parallel, non-decreasing).
+    gens: Vec<u64>,
+    /// Edits in application order.
+    edits: Vec<LineEdit>,
+    /// The journal is complete for every generation `>= floor`.
+    floor: u64,
+}
+
+const LINE_JOURNAL_CAP: usize = 256;
+
+impl LineJournal {
+    fn new(generation: u64) -> Self {
+        Self {
+            gens: Vec::new(),
+            edits: Vec::new(),
+            floor: generation,
+        }
+    }
+
+    fn reset(&mut self, generation: u64) {
+        self.gens.clear();
+        self.edits.clear();
+        self.floor = generation;
+    }
+
+    fn record(&mut self, generation: u64, edits: &[LineEdit]) {
+        if edits.len() > LINE_JOURNAL_CAP / 2 {
+            self.reset(generation);
+            return;
+        }
+        if self.edits.len() + edits.len() > LINE_JOURNAL_CAP {
+            let cut = LINE_JOURNAL_CAP / 2;
+            self.floor = self.gens[cut - 1];
+            self.gens.drain(..cut);
+            self.edits.drain(..cut);
+        }
+        self.gens.extend(std::iter::repeat_n(generation, edits.len()));
+        self.edits.extend_from_slice(edits);
+    }
+
+    fn since(&self, generation: u64) -> Option<&[LineEdit]> {
+        if generation < self.floor {
+            return None;
+        }
+        let i = self.gens.partition_point(|&g| g <= generation);
+        Some(&self.edits[i..])
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Eol {
     Lf,
@@ -161,6 +237,7 @@ pub struct Document {
     id: u64,
     /// Process-unique content stamp; replaced on every mutation (see [`NEXT_STAMP`]).
     generation: u64,
+    lines: LineJournal,
 }
 
 impl Document {
@@ -174,8 +251,10 @@ impl Document {
             bom: false,
             dominant_eol: Eol::Lf,
             id: next_stamp(),
-            generation: next_stamp(),
+            generation: 0,
+            lines: LineJournal::new(0),
         }
+        .stamped()
     }
 
     pub fn from_str(text: &str, path: Option<PathBuf>) -> Self {
@@ -191,8 +270,10 @@ impl Document {
             bom: false,
             dominant_eol: eol,
             id: next_stamp(),
-            generation: next_stamp(),
+            generation: 0,
+            lines: LineJournal::new(0),
         }
+        .stamped()
     }
 
     /// Construct a document restored from an unsaved Hot Exit draft: starts marked `is_dirty() == true`
@@ -215,8 +296,10 @@ impl Document {
             bom,
             dominant_eol: eol,
             id: next_stamp(),
-            generation: next_stamp(),
+            generation: 0,
+            lines: LineJournal::new(0),
         }
+        .stamped()
     }
 
     /// Open a file lazily: O(1) BOM & first-8KB binary check + initial 64 KB index only.
@@ -261,8 +344,10 @@ impl Document {
             bom,
             dominant_eol: eol,
             id: next_stamp(),
-            generation: next_stamp(),
-        })
+            generation: 0,
+            lines: LineJournal::new(0),
+        }
+        .stamped())
     }
 
     #[inline]
@@ -365,6 +450,31 @@ impl Document {
         self.generation
     }
 
+    /// Line-level edits applied since `generation` (a value previously returned by
+    /// [`Self::generation`]), in application order, or `None` when they are no longer known (the
+    /// journal is bounded, and reloads or language changes are not line edits). `None` means
+    /// "rebuild from scratch".
+    pub fn line_edits_since(&self, generation: u64) -> Option<&[LineEdit]> {
+        self.lines.since(generation)
+    }
+
+    fn stamped(mut self) -> Self {
+        self.bump_untracked();
+        self
+    }
+
+    /// New generation for a change the line journal cannot describe.
+    fn bump_untracked(&mut self) {
+        self.generation = next_stamp();
+        self.lines.reset(self.generation);
+    }
+
+    /// New generation for text changes described by `edits` (in application order).
+    fn bump_with_edits(&mut self, edits: &[LineEdit]) {
+        self.generation = next_stamp();
+        self.lines.record(self.generation, edits);
+    }
+
     /// Stable identity of this logical document for per-document view state.
     #[inline]
     pub fn id(&self) -> u64 {
@@ -381,7 +491,7 @@ impl Document {
             return;
         }
         self.syntax.set_language(language);
-        self.generation = next_stamp();
+        self.bump_untracked();
     }
 
     pub fn prepare_syntax_to(&mut self, target_line: usize) {
@@ -639,6 +749,7 @@ impl Document {
         }
         let after = offset + inserted.len() as u64;
         let delta_lines = self.tree.editable_line_count() as isize - lines_before as isize;
+        let line_edit = LineEdit::replacing(start_line, &deleted, &inserted);
 
         self.undo.record(
             EditOp {
@@ -652,7 +763,7 @@ impl Document {
             coalescable,
         );
         self.syntax.notify_edit(start_line, delta_lines);
-        self.generation = next_stamp();
+        self.bump_with_edits(&[line_edit]);
         Ok(after)
     }
 
@@ -707,6 +818,7 @@ impl Document {
 
         // Apply back-to-front so earlier offsets stay exact.
         let mut ops = Vec::with_capacity(normalized.len());
+        let mut line_edits = Vec::with_capacity(normalized.len());
         let mut earliest_line = usize::MAX;
         for (offset, removed_len, inserted) in normalized.into_iter().rev() {
             let (line, _) = self.tree.byte_to_line_col(offset);
@@ -720,6 +832,7 @@ impl Document {
                 self.tree.insert(offset, &inserted);
             }
             let after = offset + inserted.len() as u64;
+            line_edits.push(LineEdit::replacing(line, &deleted, &inserted));
             ops.push(EditOp {
                 offset,
                 deleted,
@@ -733,7 +846,7 @@ impl Document {
         if earliest_line != usize::MAX {
             self.syntax.invalidate_from(earliest_line);
         }
-        self.generation = next_stamp();
+        self.bump_with_edits(&line_edits);
         Ok(result_ends)
     }
 
@@ -763,6 +876,7 @@ impl Document {
         };
         let mut scratch = SearchScratch::new();
         let mut ops = Vec::with_capacity(count);
+        let mut line_edits = Vec::with_capacity(count);
         let mut earliest_line = usize::MAX;
 
         // Apply from back to front so earlier byte offsets remain valid!
@@ -826,6 +940,7 @@ impl Document {
             if !inserted_bytes.is_empty() {
                 self.tree.insert(m.start, &inserted_bytes);
             }
+            line_edits.push(LineEdit::replacing(line, &deleted, &inserted_bytes));
             ops.push(EditOp {
                 offset: m.start,
                 deleted,
@@ -841,7 +956,7 @@ impl Document {
         if earliest_line != usize::MAX {
             self.syntax.invalidate_from(earliest_line);
         }
-        self.generation = next_stamp();
+        self.bump_with_edits(&line_edits);
         count
     }
 
@@ -916,6 +1031,7 @@ impl Document {
         let ops = self.undo.pop_undo()?;
         let mut cursor = 0u64;
         let mut earliest_line = usize::MAX;
+        let mut line_edits = Vec::with_capacity(ops.len());
         let mut verify = Vec::new();
         let mut applied = 0usize;
         // Invert ops in reverse order of application.
@@ -945,6 +1061,7 @@ impl Document {
             }
             let (line, _) = self.tree.byte_to_line_col(op.offset);
             earliest_line = earliest_line.min(line);
+            line_edits.push(LineEdit::replacing(line, &op.inserted, &op.deleted));
             if !op.inserted.is_empty() {
                 self.tree.delete(op.offset, ins_len);
             }
@@ -960,7 +1077,7 @@ impl Document {
         if !self.undo.is_dirty() {
             self.tree.set_clean();
         }
-        self.generation = next_stamp();
+        self.bump_with_edits(&line_edits);
         Some(cursor)
     }
 
@@ -970,6 +1087,7 @@ impl Document {
         let ops = self.undo.pop_redo()?;
         let mut cursor = 0u64;
         let mut earliest_line = usize::MAX;
+        let mut line_edits = Vec::with_capacity(ops.len());
         let mut verify = Vec::new();
         let mut applied = 0usize;
         for op in ops.iter() {
@@ -996,6 +1114,7 @@ impl Document {
             }
             let (line, _) = self.tree.byte_to_line_col(op.offset);
             earliest_line = earliest_line.min(line);
+            line_edits.push(LineEdit::replacing(line, &op.deleted, &op.inserted));
             if !op.deleted.is_empty() {
                 self.tree.delete(op.offset, del_len);
             }
@@ -1011,7 +1130,7 @@ impl Document {
         if !self.undo.is_dirty() {
             self.tree.set_clean();
         }
-        self.generation = next_stamp();
+        self.bump_with_edits(&line_edits);
         Some(cursor)
     }
 
@@ -1262,7 +1381,7 @@ impl Document {
             self.syntax.set_language(Language::from_path(Some(&canonical)));
         }
         self.undo.mark_saved();
-        self.generation = next_stamp();
+        self.bump_untracked();
         Ok(())
     }
 

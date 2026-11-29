@@ -4,6 +4,19 @@ All notable user-facing changes to `editor` are documented here.
 The workspace version in `Cargo.toml` (`[workspace.package] version`) is the
 single source of truth for `editor`, `editor-gui`, `Editor.app`, and GitHub Releases.
 
+## [0.6.1] - 2026-11-29
+
+### Added
+- **`Shift` + scroll scrolls sideways** in the Source view and over unwrapped Markdown code blocks (gestures the OS already turned horizontal pass through unchanged).
+
+### Fixed
+- **Flat typing latency in long Markdown files:** Live Preview now updates its height table only for the lines an edit touches (plus the table, quote, frontmatter or fence they belong to), using a small line-edit journal in `Document`. A keystroke in a 4,000-line file drops from ~45 ms to under 1 ms.
+- **Drag-selecting while editing can no longer leave the caret past the end of the document:** any edit ends an in-progress drag selection.
+- Changing the tab width now re-measures Live Preview line heights.
+
+### Changed
+- Wrapped Markdown code blocks break at word boundaries, exactly like the Source view: both now share one code wrap rule (`wrap_code_rows`).
+
 ## [0.6.0] - 2026-11-29
 
 ### Added

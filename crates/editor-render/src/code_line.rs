@@ -85,6 +85,52 @@ pub fn text_cells(text: &str, start_col: usize, tab_width: usize) -> usize {
     col - start_col
 }
 
+/// Soft-wrap a monospace line on the cell grid — the one wrap rule shared by the Source viewport
+/// and Markdown code blocks. A row breaks after the last space or tab that still fits, or mid-word
+/// when a single word is wider than the row; each row restarts at column 0 (tabs re-align per row).
+/// Calls `row(byte_start, byte_end, cells)` for every row, always at least once.
+pub fn wrap_code_rows(
+    text: &str,
+    max_cells: usize,
+    tab_width: usize,
+    mut row: impl FnMut(usize, usize, usize),
+) {
+    let max_cells = max_cells.max(1);
+    let mut row_start = 0usize;
+    let mut col = 0usize;
+    // Byte just after the last whitespace on this row, and the row's width up to it.
+    let mut last_break: Option<(usize, usize)> = None;
+    for (off, cluster) in grapheme_clusters(text) {
+        let mut cells = cluster_cells(cluster, col, tab_width);
+        if col > 0 && col + cells > max_cells {
+            match last_break.take() {
+                Some((brk, brk_cells)) if brk > row_start => {
+                    row(row_start, brk, brk_cells);
+                    row_start = brk;
+                    col = text_cells(&text[brk..off], 0, tab_width);
+                }
+                _ => {
+                    row(row_start, off, col);
+                    row_start = off;
+                    col = 0;
+                }
+            }
+            cells = cluster_cells(cluster, col, tab_width);
+            if col > 0 && col + cells > max_cells {
+                row(row_start, off, col);
+                row_start = off;
+                col = 0;
+                cells = cluster_cells(cluster, 0, tab_width);
+            }
+        }
+        col += cells;
+        if cluster == " " || cluster == "\t" {
+            last_break = Some((off + cluster.len(), col));
+        }
+    }
+    row(row_start, text.len(), col);
+}
+
 /// Paint the byte ranges covered by `runs` on the monospace grid, cluster by cluster. The first
 /// run starts at grid column `start_col`; column `c` has its left edge at `origin_x + c * cell_w`.
 /// Styling comes from `runs` (see [`resolve_styled_code_runs`]); glyphs outside the clip are skipped.
@@ -137,6 +183,32 @@ mod tests {
         assert_eq!(cluster_cells("\t", 5, 2), 1);
         assert_eq!(cluster_cells("a", 3, 4), 1);
         assert_eq!(cluster_cells("界", 0, 4), 2);
+    }
+
+    fn rows(text: &str, max: usize) -> Vec<&str> {
+        let mut out = Vec::new();
+        wrap_code_rows(text, max, 4, |s, e, _| out.push(&text[s..e]));
+        out
+    }
+
+    #[test]
+    fn code_rows_break_at_whitespace_then_mid_word() {
+        assert_eq!(rows("", 10), vec![""]);
+        assert_eq!(rows("short", 10), vec!["short"]);
+        assert_eq!(rows("let a = 1; let b = 2;", 12), vec!["let a = 1; ", "let b = 2;"]);
+        assert_eq!(rows("abcdefghijklmnop", 6), vec!["abcdef", "ghijkl", "mnop"]);
+        assert_eq!(rows("ab cdefghijklmnop", 6), vec!["ab ", "cdefgh", "ijklmn", "op"]);
+        assert_eq!(rows("界界界界", 5), vec!["界界", "界界"]);
+        // Every byte lands in exactly one row, in order, and no row exceeds the width.
+        let text = "\tfn main() { println!(\"{greeting}, world — 🚀 a fairly long line\"); }";
+        let mut next = 0;
+        wrap_code_rows(text, 11, 4, |s, e, cells| {
+            assert_eq!(s, next);
+            assert!(cells <= 11, "{cells}");
+            assert_eq!(cells, text_cells(&text[s..e], 0, 4));
+            next = e;
+        });
+        assert_eq!(next, text.len());
     }
 
     #[test]
