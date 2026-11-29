@@ -51,6 +51,9 @@ jobs:
 
   # Cross-platform design: add future `build-windows` / `build-linux` jobs alongside
   # `build-macos` and upload their archive + `<key>.meta.json` into `publish`.
+  # For `build-linux`, consider static `musl` for the pure-Rust `editor` CLI (zero glibc
+  # coupling) and an older LTS glibc baseline (`ubuntu-22.04` or a `debian:bookworm-slim`
+  # container) for `editor-gui` so binaries remain portable across older Linux distros.
   build-macos:
     needs: verify-version
     runs-on: macos-latest
