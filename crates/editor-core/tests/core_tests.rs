@@ -1242,32 +1242,26 @@ fn audit_pass2_lazy_edit_regex_replace_diff_cr_and_syntax_states() {
 
 #[test]
 fn line_edit_journal_describes_every_text_change_and_resets_when_it_cannot() {
-    use editor_core::LineEdit;
     let mut doc = Document::from_str("a\nb\nc\n", None);
     let g0 = doc.generation();
     assert_eq!(doc.line_edits_since(g0), Some(&[][..]));
 
-    // In-line typing, a line split, and a multi-line delete.
+    // One entry per applied op, sliced by generation (exact spans: see the property test).
     doc.edit(0, 0, "x", 0, true).unwrap();
     doc.edit(3, 0, "\n", 1, false).unwrap();
     let g1 = doc.generation();
     doc.edit(0, 6, "", 2, false).unwrap();
-    let one = |first, old_lines, new_lines| LineEdit { first, old_lines, new_lines };
-    assert_eq!(
-        doc.line_edits_since(g0).unwrap(),
-        &[one(0, 1, 1), one(1, 1, 2), one(0, 4, 1)]
-    );
-    assert_eq!(doc.line_edits_since(g1).unwrap(), &[one(0, 4, 1)]);
-
-    // Undo inverts the recorded op.
+    assert_eq!(doc.line_edits_since(g0).unwrap().len(), 3);
+    let last = doc.line_edits_since(g1).unwrap();
+    assert_eq!(last.len(), 1);
+    assert_eq!(last[0].old_lines - last[0].new_lines, 3, "a 3-break delete");
     let g2 = doc.generation();
     doc.undo().unwrap();
-    assert_eq!(doc.line_edits_since(g2).unwrap(), &[one(0, 1, 4)]);
-
-    // Multi-cursor edits are journaled in application order (back to front).
+    let undo = doc.line_edits_since(g2).unwrap();
+    assert_eq!(undo[0].new_lines - undo[0].old_lines, 3, "undo restores the breaks");
     let g3 = doc.generation();
     doc.edit_multi(&[(0, 0, "1".into()), (3, 0, "2\n".into())], 3).unwrap();
-    assert_eq!(doc.line_edits_since(g3).unwrap(), &[one(1, 1, 2), one(0, 1, 1)]);
+    assert_eq!(doc.line_edits_since(g3).unwrap().len(), 2);
 
     // Untracked changes and journal overflow force consumers to rebuild.
     let g4 = doc.generation();
@@ -1280,4 +1274,202 @@ fn line_edit_journal_describes_every_text_change_and_resets_when_it_cannot() {
     assert_eq!(doc.line_edits_since(g5).unwrap().len(), 1);
     doc.set_language(editor_core::Language::from_path(Some(std::path::Path::new("x.rs"))));
     assert!(doc.line_edits_since(g5).is_none());
+}
+
+/// Defining property of the line journal: applying `line_edits_since(g)` to the line list of
+/// generation `g`, then refreshing only the journaled spans from the document, reproduces the
+/// document's lines exactly — across CR / LF / CRLF documents, CRLF pairs split or joined at
+/// edit edges, multi-cursor batches, replace-all, undo and redo.
+#[test]
+fn line_edit_journal_keeps_untouched_lines_exact_under_random_edits() {
+    fn all_lines(doc: &mut Document) -> Vec<String> {
+        (0..doc.editable_line_count())
+            .map(|l| doc.line_content(l).unwrap_or_default())
+            .collect()
+    }
+    struct Rng(u64);
+    impl Rng {
+        fn next(&mut self, n: usize) -> usize {
+            self.0 = self.0.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            ((self.0 >> 33) as usize) % n.max(1)
+        }
+    }
+    let seeds = ["a\nb\r\nc\rd\n\ne", "x\r\ny\r\n\r\nz", "one\rtwo\rthree", "", "\n\n\r\n\r\r\n"];
+    let pieces = ["q", "\n", "\r", "\r\n", "ab\ncd", "\r\n\r\n", "é", "🚀", ""];
+    for seed in 0..300u64 {
+        let mut rng = Rng(seed + 1);
+        let mut doc = Document::from_str(seeds[seed as usize % seeds.len()], None);
+        let mut model = all_lines(&mut doc);
+        let mut gen = doc.generation();
+        for step in 0..60 {
+            let len = doc.len_bytes() as usize;
+            let bytes = doc.read_range(0, len);
+            let text = String::from_utf8(bytes).unwrap();
+            let pick = |rng: &mut Rng| {
+                let mut o = rng.next(len + 1);
+                while !text.is_char_boundary(o) {
+                    o -= 1;
+                }
+                o as u64
+            };
+            match rng.next(8) {
+                0..=3 => {
+                    let a = pick(&mut rng);
+                    let b = pick(&mut rng).max(a);
+                    let rm = if rng.next(2) == 0 { 0 } else { (b - a).min(6) };
+                    let mut end = (a + rm) as usize;
+                    while !text.is_char_boundary(end) {
+                        end += 1;
+                    }
+                    doc.edit(a, end as u64 - a, pieces[rng.next(pieces.len())], step, false).unwrap();
+                }
+                4 => {
+                    let (a, b) = (pick(&mut rng), pick(&mut rng));
+                    let (a, b) = (a.min(b), a.max(b));
+                    let edits = if a == b {
+                        vec![(a, 0, "\r".to_string())]
+                    } else {
+                        vec![(a, 0, "\n".to_string()), (b, 0, "x\r\n".to_string())]
+                    };
+                    doc.edit_multi(&edits, step).unwrap();
+                }
+                5 => {
+                    let q = ["\r", "\n", "b", "\r\n"][rng.next(4)];
+                    doc.replace_all(q, ["", "\n", "Z"][rng.next(3)], editor_core::SearchOptions::default(), step);
+                }
+                6 => {
+                    doc.undo();
+                }
+                _ => {
+                    doc.redo();
+                }
+            }
+            let Some(edits) = doc.line_edits_since(gen) else {
+                model = all_lines(&mut doc);
+                gen = doc.generation();
+                continue;
+            };
+            let edits = edits.to_vec();
+            let mut fresh: Vec<Option<String>> = model.iter().cloned().map(Some).collect();
+            for e in &edits {
+                assert!(e.first + e.old_lines <= fresh.len(), "seed {seed} step {step}: {e:?} beyond {}", fresh.len());
+                fresh.splice(e.first..e.first + e.old_lines, std::iter::repeat_n(None, e.new_lines));
+            }
+            let actual = all_lines(&mut doc);
+            assert_eq!(fresh.len(), actual.len(), "seed {seed} step {step}: line count {edits:?}");
+            for (l, (m, a)) in fresh.iter().zip(&actual).enumerate() {
+                if let Some(m) = m {
+                    assert_eq!(m, a, "seed {seed} step {step}: untouched line {l} changed; edits {edits:?}");
+                }
+            }
+            model = actual;
+            gen = doc.generation();
+        }
+    }
+}
+
+/// The incremental syntax cache must always agree with a fresh lex of the same text: after any
+/// edit (typing, line splits/joins, multi-cursor, undo/redo), every line's start state matches.
+#[test]
+fn syntax_start_states_match_fresh_lex_after_random_edits() {
+    struct Rng(u64);
+    impl Rng {
+        fn next(&mut self, n: usize) -> usize {
+            self.0 = self.0.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            ((self.0 >> 33) as usize) % n.max(1)
+        }
+    }
+    let cases: &[(&str, &str, &[&str])] = &[
+        ("t.md", "# T\n\ntext\n\n```rust\nlet a = 1;\n```\n\n~~~\nx\n~~~\n\nend\n", &["```", "~~~", "~~~ w", "\n", "x", "`", "\n\n", "> ", "| a |"]),
+        ("t.rs", "fn a() {\n    /* c */\n    let s = \"x\";\n}\n", &["/*", "*/", "\"", "\n", "r#\"", "\"#", "//", "x"]),
+    ];
+    for (name, seed_text, pieces) in cases {
+        for seed in 0..200u64 {
+            let mut rng = Rng(seed + 1);
+            let mut doc = Document::from_str(seed_text, Some(PathBuf::from(name)));
+            for step in 0..40 {
+                let len = doc.len_bytes() as usize;
+                let text = String::from_utf8(doc.read_range(0, len)).unwrap();
+                let pick = |rng: &mut Rng| {
+                    let mut o = rng.next(len + 1);
+                    while !text.is_char_boundary(o) {
+                        o -= 1;
+                    }
+                    o as u64
+                };
+                // Query states at random points between edits, as rendering does.
+                if rng.next(2) == 0 {
+                    let l = rng.next(doc.editable_line_count());
+                    let _ = doc.line_syntax_start_state(l);
+                }
+                match rng.next(7) {
+                    0..=2 => {
+                        let o = pick(&mut rng);
+                        doc.edit(o, 0, pieces[rng.next(pieces.len())], step, rng.next(2) == 0).unwrap();
+                    }
+                    3 => {
+                        let a = pick(&mut rng);
+                        let mut b = (a as usize + 1 + rng.next(12)).min(len);
+                        while !text.is_char_boundary(b) {
+                            b += 1;
+                        }
+                        doc.edit(a, b as u64 - a, "", step, false).unwrap();
+                    }
+                    4 => {
+                        let (a, b) = (pick(&mut rng), pick(&mut rng));
+                        let (a, b) = (a.min(b), a.max(b));
+                        let p = pieces[rng.next(pieces.len())].to_string();
+                        let edits = if a == b { vec![(a, 0, p)] } else { vec![(a, 0, p.clone()), (b, 0, p)] };
+                        doc.edit_multi(&edits, step).unwrap();
+                    }
+                    5 if rng.next(2) == 0 => {
+                        doc.undo();
+                    }
+                    _ => {
+                        doc.redo();
+                    }
+                }
+                // Like a frame: several edits may land between catch-ups.
+                if rng.next(3) == 0 {
+                    continue;
+                }
+                let len = doc.len_bytes() as usize;
+                let now = String::from_utf8(doc.read_range(0, len)).unwrap();
+                let mut fresh = Document::from_str(&now, Some(PathBuf::from(name)));
+                let total = doc.editable_line_count();
+                // Query in a random order first, then check every line.
+                let probe = rng.next(total);
+                let _ = doc.line_syntax_start_state(probe);
+                doc.prepare_syntax_to(total);
+                for l in 0..total {
+                    assert_eq!(
+                        doc.line_syntax_start_state(l),
+                        fresh.line_syntax_start_state(l),
+                        "{name} seed {seed} step {step}: line {l} {:?}\n{now}",
+                        doc.line_content(l)
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// Regression: a partial catch-up (lexing only up to a probed line) followed by an edit further
+/// up must not "converge" before the old re-lex frontier, which left everything after a newly
+/// opened fence lexed as if the fence did not exist.
+#[test]
+fn syntax_catch_up_never_converges_before_a_stale_frontier() {
+    let text = "# T\n\ntext\n\n```rust\nlet a = 1;\n```\n\n~~~\nx\n~~~\n\nend\n";
+    let mut doc = Document::from_str(text, Some(PathBuf::from("t.md")));
+    doc.prepare_syntax_to(doc.editable_line_count());
+    doc.edit(5, 0, "```", 0, false).unwrap(); // `text` -> "```text": opens a fence
+    let _ = doc.line_syntax_start_state(4); // partial catch-up to line 4
+    doc.edit(2, 0, "x", 1, false).unwrap(); // edit above it
+    let total = doc.editable_line_count();
+    doc.prepare_syntax_to(total);
+    let now = String::from_utf8(doc.read_range(0, doc.len_bytes() as usize)).unwrap();
+    let mut fresh = Document::from_str(&now, Some(PathBuf::from("t.md")));
+    for l in 0..total {
+        assert_eq!(doc.line_syntax_start_state(l), fresh.line_syntax_start_state(l), "line {l}");
+    }
 }

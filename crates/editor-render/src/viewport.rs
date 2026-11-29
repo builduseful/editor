@@ -1049,7 +1049,6 @@ impl Viewport {
         }
 
         let mut tokens: Vec<TokenSpan> = Vec::with_capacity(64);
-        let mut syntax_prepared = false;
         let mut cur_y = layout.text.y as f32 - self.scroll_sub_y_px;
         let view_bottom = (layout.text.bottom().min(clip.bottom())) as f32;
         let clip_top = clip.y as f32;
@@ -1091,10 +1090,6 @@ impl Viewport {
                 };
 
             if !is_windowed {
-                if !syntax_prepared {
-                    doc.prepare_syntax_to(line_idx);
-                    syntax_prepared = true;
-                }
                 doc.lex_line(line_idx, &line_text, &mut tokens);
             } else {
                 tokens.clear();

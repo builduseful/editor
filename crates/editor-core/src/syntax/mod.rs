@@ -491,6 +491,14 @@ impl SyntaxCache {
     /// Adjust cached end-states when an edit at `line` changes the line count by `delta_lines`.
     pub fn notify_edit(&mut self, start_line: usize, delta_lines: isize) {
         self.dirty_from = self.dirty_from.min(start_line);
+        // An earlier pending edit below this one moves with the line-count change, so catch-up
+        // cannot "converge" before reaching it.
+        if self.dirty_through > start_line {
+            self.dirty_through = self
+                .dirty_through
+                .saturating_add_signed(delta_lines)
+                .max(start_line);
+        }
         if start_line < self.cache_offset {
             // Edit happened before our sliding window -> reset window cleanly on next render.
             self.cache_offset = 0;
@@ -601,9 +609,19 @@ impl SyntaxCache {
             }
             state = next_state;
         }
-        self.dirty_from = self.dirty_from.max(target_line);
-        if self.dirty_from > self.dirty_through {
+        self.advance_dirty_from(target_line);
+    }
+
+    /// Move the re-lex frontier forward to `line` without having converged. Cached states from
+    /// `line` on still predate the pending edits, and are only consistent with *each other*; so a
+    /// later catch-up (say after another edit further up) may trust convergence no earlier than
+    /// this frontier. Once nothing stale remains cached, the bound is dropped.
+    fn advance_dirty_from(&mut self, line: usize) {
+        self.dirty_from = self.dirty_from.max(line);
+        if self.dirty_from >= self.cache_offset + self.end_states.len() {
             self.dirty_through = 0;
+        } else {
+            self.dirty_through = self.dirty_through.max(self.dirty_from);
         }
     }
 
@@ -635,7 +653,7 @@ impl SyntaxCache {
         if line_text.is_empty() || line_text.len() > MAX_LEX_LINE_BYTES {
             self.set_end_state(line_idx, start_state);
             if line_idx == self.dirty_from {
-                self.dirty_from = line_idx + 1;
+                self.advance_dirty_from(line_idx + 1);
             }
             return start_state;
         }
@@ -646,7 +664,7 @@ impl SyntaxCache {
 
         self.set_end_state(line_idx, end_state);
         if line_idx == self.dirty_from {
-            self.dirty_from = line_idx + 1;
+            self.advance_dirty_from(line_idx + 1);
         }
         end_state
     }

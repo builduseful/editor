@@ -11588,6 +11588,13 @@ impl EditorApp {
                             if let Some(SpecializedView::Markdown(ref mut md)) =
                                 sec.specialized_view
                             {
+                                if dx_px.abs() > dy_px.abs()
+                                    && md.scroll_horizontal_at(dx_px, x_px, y_px, &mut sec.doc)
+                                {
+                                    self.mark_dirty_rect(pr.body);
+                                    host.request_redraw();
+                                    return;
+                                }
                                 md.scroll_by(
                                     dy_px,
                                     &mut sec.doc,

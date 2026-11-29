@@ -4,6 +4,14 @@ All notable user-facing changes to `editor` are documented here.
 The workspace version in `Cargo.toml` (`[workspace.package] version`) is the
 single source of truth for `editor`, `editor-gui`, `Editor.app`, and GitHub Releases.
 
+## [0.6.2] - 2026-11-29
+
+### Fixed
+- **Syntax highlighting could go stale after edits:** when an edit landed above a region the incremental lexer had only partly re-lexed (for example typing ```` ``` ```` to open a fence, then editing a line above it before scrolling), lines after the fence could keep their old highlighting and Markdown block styling. The syntax cache now never trusts convergence before its re-lex frontier, shifts pending edit bounds with later line-count changes, and `Document::lex_line` always lexes from an up-to-date start state.
+- **Line edit journal is exact for CR and CRLF files:** edits that split or join a `\r\n` pair, or land in CR-only files, now always re-measure the right Markdown lines, at no extra cost per keystroke.
+- **Frontmatter re-measures precisely:** editing near the top of a Markdown file without frontmatter no longer re-lays out its first 64 lines, and lines inserted inside frontmatter always re-measure its moved closing `---`.
+- `Shift` + scroll and horizontal trackpad gestures now pan unwrapped code blocks in inactive split panes too.
+
 ## [0.6.1] - 2026-11-29
 
 ### Added

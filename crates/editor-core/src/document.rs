@@ -42,15 +42,12 @@ pub struct LineEdit {
     pub new_lines: usize,
 }
 
-impl LineEdit {
-    fn replacing(first: usize, removed: &[u8], inserted: &[u8]) -> Self {
-        let lines = |b: &[u8]| 1 + b.iter().filter(|&&c| c == b'\n').count();
-        Self {
-            first,
-            old_lines: lines(removed),
-            new_lines: lines(inserted),
-        }
-    }
+/// The "before" half of a [`LineEdit`] (see [`Document::line_edit_begin`]).
+#[derive(Clone, Copy)]
+struct LineEditStart {
+    first: usize,
+    old_lines: usize,
+    lines_before: usize,
 }
 
 /// Bounded journal of recent [`LineEdit`]s, letting per-line derived tables (Markdown Live
@@ -458,6 +455,41 @@ impl Document {
         self.lines.since(generation)
     }
 
+    /// Start a [`LineEdit`] for a pending replacement whose bytes start on line `start_line`
+    /// and end on line `end_line`. The span is widened by one line on each side: a single byte
+    /// moves at most one line, so a `\r` / `\n` pair joined or split at either edge (CR, LF and
+    /// CRLF all break lines) stays inside it — with no extra tree lookups on the typing path.
+    fn line_edit_begin(&self, start_line: usize, end_line: usize) -> LineEditStart {
+        let lines_before = self.tree.editable_line_count();
+        let first = start_line.saturating_sub(1);
+        let last = (end_line + 1).min(lines_before.saturating_sub(1)).max(first);
+        LineEditStart {
+            first,
+            old_lines: last - first + 1,
+            lines_before,
+        }
+    }
+
+    /// Line holding byte `offset + len` (the end of a pending replacement starting on `line`).
+    fn edit_end_line(&mut self, line: usize, offset: u64, len: u64) -> usize {
+        if len == 0 {
+            line
+        } else {
+            self.tree.byte_to_line_col(offset + len).0
+        }
+    }
+
+    /// Complete a [`LineEdit`] once the tree has changed: the span's new length is its old
+    /// length plus the exact change in the document's line count.
+    fn line_edit_end(&self, start: LineEditStart) -> LineEdit {
+        let delta = self.tree.editable_line_count() as isize - start.lines_before as isize;
+        LineEdit {
+            first: start.first,
+            old_lines: start.old_lines,
+            new_lines: (start.old_lines as isize + delta).max(1) as usize,
+        }
+    }
+
     fn stamped(mut self) -> Self {
         self.bump_untracked();
         self
@@ -677,6 +709,8 @@ impl Document {
     }
 
     pub fn lex_line(&mut self, line_idx: usize, line_text: &str, out: &mut Vec<TokenSpan>) {
+        // Always lex from an up-to-date start state (an O(1) no-op when lexing lines in order).
+        self.prepare_syntax_to(line_idx);
         self.syntax.lex_line(line_idx, line_text, out);
     }
 
@@ -735,9 +769,8 @@ impl Document {
         // Ensure lazy base indexing covers the full edited range BEFORE sampling `lines_before`
         // so newly indexed base lines never inflate `delta_lines` and desync `SyntaxCache`.
         let (start_line, _) = self.tree.byte_to_line_col(offset);
-        if removed_len > 0 {
-            let _ = self.tree.byte_to_line_col(offset + removed_len);
-        }
+        let end_line = self.edit_end_line(start_line, offset, removed_len);
+        let line_start = self.line_edit_begin(start_line, end_line);
         let lines_before = self.tree.editable_line_count();
         let deleted = if removed_len > 0 {
             self.tree.delete(offset, removed_len)
@@ -749,7 +782,7 @@ impl Document {
         }
         let after = offset + inserted.len() as u64;
         let delta_lines = self.tree.editable_line_count() as isize - lines_before as isize;
-        let line_edit = LineEdit::replacing(start_line, &deleted, &inserted);
+        let line_edit = self.line_edit_end(line_start);
 
         self.undo.record(
             EditOp {
@@ -823,6 +856,8 @@ impl Document {
         for (offset, removed_len, inserted) in normalized.into_iter().rev() {
             let (line, _) = self.tree.byte_to_line_col(offset);
             earliest_line = earliest_line.min(line);
+            let end_line = self.edit_end_line(line, offset, removed_len);
+            let line_start = self.line_edit_begin(line, end_line);
             let deleted = if removed_len > 0 {
                 self.tree.delete(offset, removed_len)
             } else {
@@ -832,7 +867,7 @@ impl Document {
                 self.tree.insert(offset, &inserted);
             }
             let after = offset + inserted.len() as u64;
-            line_edits.push(LineEdit::replacing(line, &deleted, &inserted));
+            line_edits.push(self.line_edit_end(line_start));
             ops.push(EditOp {
                 offset,
                 deleted,
@@ -887,6 +922,8 @@ impl Document {
         for m in matches.into_iter().rev() {
             let (line, _) = self.tree.byte_to_line_col(m.start);
             earliest_line = earliest_line.min(line);
+            let end_line = self.edit_end_line(line, m.start, m.end - m.start);
+            let line_start = self.line_edit_begin(line, end_line);
             let prev_ch = if is_regex && m.start > 0 {
                 let back = m.start.min(4) as usize;
                 let n = self.tree.read_into_slice(m.start - back as u64, &mut ctx_buf[..back]);
@@ -940,7 +977,7 @@ impl Document {
             if !inserted_bytes.is_empty() {
                 self.tree.insert(m.start, &inserted_bytes);
             }
-            line_edits.push(LineEdit::replacing(line, &deleted, &inserted_bytes));
+            line_edits.push(self.line_edit_end(line_start));
             ops.push(EditOp {
                 offset: m.start,
                 deleted,
@@ -1061,13 +1098,15 @@ impl Document {
             }
             let (line, _) = self.tree.byte_to_line_col(op.offset);
             earliest_line = earliest_line.min(line);
-            line_edits.push(LineEdit::replacing(line, &op.inserted, &op.deleted));
+            let end_line = self.edit_end_line(line, op.offset, ins_len);
+            let line_start = self.line_edit_begin(line, end_line);
             if !op.inserted.is_empty() {
                 self.tree.delete(op.offset, ins_len);
             }
             if !op.deleted.is_empty() {
                 self.tree.insert(op.offset, &op.deleted);
             }
+            line_edits.push(self.line_edit_end(line_start));
             cursor = op.cursor_before;
             applied += 1;
         }
@@ -1114,13 +1153,15 @@ impl Document {
             }
             let (line, _) = self.tree.byte_to_line_col(op.offset);
             earliest_line = earliest_line.min(line);
-            line_edits.push(LineEdit::replacing(line, &op.deleted, &op.inserted));
+            let end_line = self.edit_end_line(line, op.offset, del_len);
+            let line_start = self.line_edit_begin(line, end_line);
             if !op.deleted.is_empty() {
                 self.tree.delete(op.offset, del_len);
             }
             if !op.inserted.is_empty() {
                 self.tree.insert(op.offset, &op.inserted);
             }
+            line_edits.push(self.line_edit_end(line_start));
             cursor = op.cursor_after;
             applied += 1;
         }

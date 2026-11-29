@@ -7946,6 +7946,20 @@ fn markdown_live_preview_fuzz_never_panics_and_keeps_caret_valid() {
                 16 => InputEvent::Command(if next(2) == 0 { AppCommand::Undo } else { AppCommand::Redo }),
                 17 => InputEvent::KeyDown { key: Key::Delete, mods: none, text: None },
                 18 if next(10) == 0 => InputEvent::Command(AppCommand::ToggleViewMode),
+                18 => InputEvent::Command(
+                    [
+                        AppCommand::SelectNextOccurrence,
+                        AppCommand::SelectAll,
+                        AppCommand::Cut,
+                        AppCommand::Copy,
+                        AppCommand::Paste,
+                        AppCommand::DuplicateLine,
+                        AppCommand::DeleteLine,
+                        AppCommand::MoveLineUp,
+                        AppCommand::MoveLineDown,
+                        AppCommand::ToggleComment,
+                    ][next(10) as usize],
+                ),
                 _ => InputEvent::KeyDown { key: Key::PageDown, mods: none, text: None },
             };
             log.push(format!("{ev:?} | caret {} anchor {} len {}", app.caret, app.anchor, app.doc.len_bytes()));
@@ -7959,6 +7973,9 @@ fn markdown_live_preview_fuzz_never_panics_and_keeps_caret_valid() {
                 app.anchor,
                 log[log.len().saturating_sub(6)..].join("\n")
             );
+            for &(a, c) in &app.extra_cursors {
+                assert!(a <= len && c <= len, "seed {seed} step {step}: extra cursor ({a}, {c}) beyond {len}");
+            }
             let (cl, col) = app.doc.byte_to_line_col(app.caret);
             let text = app.doc.line_content(cl).unwrap_or_default();
             assert!(text.is_char_boundary(col.min(text.len())), "seed {seed} step {step}: caret splits a char");
@@ -8068,4 +8085,56 @@ fn shift_scroll_pans_unwrapped_markdown_code_block() {
     let (line_after, col_after) = click_col(&mut app, &mut raster, &mut clip, &mut host);
     assert_eq!(line_after, 3);
     assert!(col_after > col_before + 10, "code block should have panned: {col_before} -> {col_after}");
+}
+
+/// Horizontal gestures (and Shift+scroll) pan an unwrapped code block in an *inactive* split
+/// pane exactly like in the active one.
+#[test]
+fn shift_scroll_pans_code_block_in_inactive_split_pane() {
+    use editor_app::OpenMode;
+    use editor_render::{MarkdownHitKind, SpecializedView};
+    use std::path::Path;
+
+    let md = format!("# Code\n\n```text\n{}\n```\n", "abcdefghij".repeat(60));
+    let fs = Arc::new(MemoryFileSystem::new());
+    fs.add_file("/ws/code.md", md.into_bytes());
+    let mut app = EditorApp::new(fs.clone(), 1400, 700, 1.0);
+    let mut raster = BuiltinBitmapRasterizer;
+    let mut clip = MemoryClipboard::new();
+    let mut host = HeadlessHost::new();
+    app.open_file_with_mode(Path::new("/ws/code.md"), OpenMode::Keep, &mut host).unwrap();
+    app.render(&mut raster);
+    let r = match app.specialized_view {
+        Some(SpecializedView::Markdown(ref md)) => md
+            .interactive_control_rect(MarkdownHitKind::CodeToggleWrap { open_line: 2 })
+            .expect("wrap control painted"),
+        _ => panic!("live preview expected"),
+    };
+    let (cx, cy) = ((r.x + r.w / 2) as f32, (r.y + r.h / 2) as f32);
+    app.handle_event(InputEvent::MouseDown { x_px: cx, y_px: cy, button: MouseButton::Left, click_count: 1, mods: Modifiers::NONE }, &mut raster, &mut clip, &mut host);
+    app.handle_event(InputEvent::MouseUp { x_px: cx, y_px: cy, button: MouseButton::Left, mods: Modifiers::NONE }, &mut raster, &mut clip, &mut host);
+    app.render(&mut raster);
+    // The code row's offset from the top of the text area (the same in every pane).
+    let code_dy = r.y + r.h + 16 - app.layout.viewport.y;
+
+    let first_pane = app.active_id;
+    app.handle_event(InputEvent::Command(AppCommand::SplitPane), &mut raster, &mut clip, &mut host);
+    app.render(&mut raster);
+    assert_ne!(app.active_id, first_pane, "the split should focus the new pane");
+    let body = app.layout.grid.get(first_pane).expect("first pane still laid out").body;
+    let code_y = body.y + code_dy;
+    assert!(body.contains(body.x + body.w / 2, code_y), "code row inside the inactive pane");
+
+    let snapshot = |app: &EditorApp| -> Vec<u32> {
+        (body.y..body.y + body.h)
+            .flat_map(|y| (body.x..body.x + body.w).map(move |x| (x, y)))
+            .map(|(x, y)| app.framebuffer.pixel_at(x as u32, y as u32))
+            .collect()
+    };
+    let before = snapshot(&app);
+    let shift = Modifiers { shift: true, ..Modifiers::NONE };
+    app.handle_event(InputEvent::Scroll { dx_px: 0.0, dy_px: 150.0, x_px: (body.x + body.w / 2) as f32, y_px: code_y as f32, mods: shift }, &mut raster, &mut clip, &mut host);
+    app.render(&mut raster);
+    assert_ne!(before, snapshot(&app), "the inactive pane's code block should have panned");
+    assert_ne!(app.active_id, first_pane, "scrolling must not steal focus");
 }

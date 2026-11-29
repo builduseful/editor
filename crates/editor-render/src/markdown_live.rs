@@ -342,6 +342,8 @@ pub struct MarkdownLiveView {
     /// Document generation `heights` reflects; 0 forces a full rebuild. Geometry changes reset
     /// it in [`Self::prepare`], so the table itself only tracks text.
     height_doc_gen: u64,
+    /// Last line of the frontmatter `heights` was measured with (its lines lay out as one block).
+    height_fm_end: Option<usize>,
     /// Reused token scratch for syntax-highlighted fenced code blocks.
     code_tokens_scratch: Vec<TokenSpan>,
     /// Reused styled code-run scratch (zero per-line heap allocation).
@@ -389,6 +391,7 @@ impl MarkdownLiveView {
             height_prefix: Vec::new(),
             height_total: 0.0,
             height_doc_gen: 0,
+            height_fm_end: None,
             code_tokens_scratch: Vec::new(),
             code_runs_scratch: Vec::new(),
             code_wrap: true,
@@ -441,6 +444,7 @@ impl MarkdownLiveView {
         self.height_states.clear();
         self.height_prefix.clear();
         self.height_doc_gen = 0;
+        self.height_fm_end = None;
     }
 
     /// Invalidate layout & cumulative heights after a view-only change (e.g. code wrap).
@@ -2302,7 +2306,10 @@ impl MarkdownLiveView {
         let dirty = (self.height_doc_gen != 0)
             .then(|| doc.line_edits_since(self.height_doc_gen))
             .flatten()
-            .and_then(|edits| splice_line_edits(&mut self.heights, &mut self.height_states, edits))
+            .and_then(|edits| {
+                self.height_fm_end = self.height_fm_end.map(|l| map_line_through_edits(l, edits));
+                splice_line_edits(&mut self.heights, &mut self.height_states, edits)
+            })
             .filter(|_| self.heights.len() == total_lines);
         let (lo, hi) = dirty.unwrap_or_else(|| {
             self.heights.clear();
@@ -2311,7 +2318,11 @@ impl MarkdownLiveView {
             self.height_states.resize(total_lines, LexState::NORMAL);
             (0, total_lines)
         });
-        self.remeasure_heights(doc, lo, hi, geom, theme, atlas, rasterizer);
+        // Frontmatter lines depend on each other; re-measure the block as it was and as it is.
+        let fm_end = self.frontmatter_for(doc).map(|f| f.end_line);
+        let fm_reach = self.height_fm_end.max(fm_end);
+        self.height_fm_end = fm_end;
+        self.remeasure_heights(doc, lo, hi, fm_reach, geom, theme, atlas, rasterizer);
 
         let top_canvas = px(TOP_CANVAS_PAD_PT, geom.scale) as f32;
         self.height_prefix.clear();
@@ -2327,7 +2338,8 @@ impl MarkdownLiveView {
     }
 
     /// Re-measure the resting heights of lines `[lo, hi)`, widened to every line whose layout
-    /// can depend on them: the frontmatter window, contiguous table / quote rows on either
+    /// can depend on them: the frontmatter block (`fm_reach`: its last line before or after
+    /// the edit), contiguous table / quote rows on either
     /// side, and onward until the lexer start state matches what it was (so opening or closing
     /// a fence re-measures exactly the lines it re-classifies).
     #[allow(clippy::too_many_arguments)]
@@ -2336,6 +2348,7 @@ impl MarkdownLiveView {
         doc: &mut Document,
         lo: usize,
         hi: usize,
+        fm_reach: Option<usize>,
         geom: ColumnGeometry,
         theme: &Theme,
         atlas: &mut GlyphAtlas,
@@ -2343,9 +2356,9 @@ impl MarkdownLiveView {
     ) {
         let total = self.heights.len();
         let (mut lo, mut hi) = (lo.min(total), hi.min(total));
-        if lo < FRONTMATTER_SCAN_LINES {
+        if let Some(end) = fm_reach.filter(|&end| lo <= end + 1) {
             lo = 0;
-            hi = hi.max(FRONTMATTER_SCAN_LINES.min(total));
+            hi = hi.max((end + 2).min(total));
         }
         while lo > 0 && joins_neighbours(doc, lo - 1) {
             lo -= 1;
@@ -3584,6 +3597,19 @@ fn splice_line_edits(
     Some(dirty.unwrap_or((0, 0)))
 }
 
+/// Where line `line` ends up after `edits`; a line inside a replaced span maps to that span's
+/// last line (the furthest it can have moved).
+fn map_line_through_edits(mut line: usize, edits: &[LineEdit]) -> usize {
+    for e in edits {
+        if line >= e.first + e.old_lines {
+            line = line + e.new_lines - e.old_lines;
+        } else if line >= e.first {
+            line = e.first + e.new_lines - 1;
+        }
+    }
+    line
+}
+
 /// Whether `line`'s layout can depend on its neighbours' text: table rows (column widths and
 /// the separator) and blockquote rows (callout headers). Deliberately loose: a false positive
 /// only re-measures a line that didn't need it.
@@ -4804,6 +4830,12 @@ mod tests {
 
         let fm = "---\ntitle: x\n---\n\nBody\n";
         assert_incremental_matches_full(fm, &[("---\nt", "t"), ("title", "---\ntitle")]);
+        // Lines inserted inside the frontmatter move its closing `---` (now a rule) down.
+        let fm2 = "---\ntitle: T\ntags: a\n---\n\n# Head\n\nBody\n";
+        assert_incremental_matches_full(fm2, &[("title: ", "title: \n\n")]);
+        // A fence typed above, then an edit further up before the lexer caught up past it.
+        let late = format!("# T\n\ntext\n\n~~~ w\n{}~~~\n\nEnd\n", "body\n".repeat(8));
+        assert_incremental_matches_full(&late, &[("text", "```text"), ("# T", "# xT")]);
     }
 
     /// The incrementally maintained height table must equal a from-scratch rebuild after every
