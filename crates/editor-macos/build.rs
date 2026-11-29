@@ -19,7 +19,7 @@ fn main() {
     clang.args([
         "-c",
         "-fobjc-arc",
-        "-O2",
+        "-Os",
         "-Wall",
         "-Wextra",
         "-mmacosx-version-min=13.0",

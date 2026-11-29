@@ -105,11 +105,13 @@ impl ShelfPacker {
         }
     }
 
-    fn clear(&mut self) {
+    fn reset(&mut self, width: u32, height: u32) {
+        self.width = width;
+        self.height = height;
         self.cursor_x = 1;
         self.cursor_y = 1;
         self.row_height = 0;
-        self.pixels.fill(0);
+        self.pixels = vec![0u8; (width as usize) * (height as usize) * self.bytes_per_pixel];
     }
 
     fn allocate(&mut self, w: u32, h: u32, src: &[u8]) -> Option<(u32, u32)> {
@@ -193,14 +195,25 @@ impl GlyphAtlas {
     }
 
     pub fn clear(&mut self) {
-        self.alpha.clear();
-        self.color.clear();
+        // Reset backing pixel buffers to their compact initial footprint (64 KB alpha / 0 B color)
+        // so high-water zoom or emoji sessions never retain 1–5 MB permanently.
+        self.alpha.reset(256, 256);
+        self.color.reset(0, 0);
         self.cache.clear();
+        if self.cache.capacity() > 512 {
+            self.cache.shrink_to_fit();
+        }
         self.metrics_cache.clear();
         self.fast_mono_size_q4 = 0;
         self.fast_mono = [None; 96];
         self.fast_mono_bold = [None; 96];
         self.fast_mono_italic = [None; 96];
+    }
+
+    /// Total resident pixel-backing bytes across the alpha and color emoji atlases.
+    #[inline]
+    pub fn pixel_bytes(&self) -> usize {
+        self.alpha.pixels.len() + self.color.pixels.len()
     }
 
     #[inline]

@@ -7415,3 +7415,78 @@ fn palette_list_and_preview_scrollbars_and_lazy_large_file_promotion() {
         promoted_scroll
     );
 }
+
+#[test]
+fn trim_idle_caches_reclaims_caches_without_losing_edits_scroll_or_open_palette() {
+    let fs = Arc::new(MemoryFileSystem::new());
+    let large_path = PathBuf::from("/ws/big.rs");
+    let mut body = String::with_capacity(350_000);
+    for i in 0..7000usize {
+        body.push_str(&format!("pub fn line_{i:05}_value() -> usize {{ {i} }}\n"));
+    }
+    fs.add_file(&large_path, body.as_bytes().to_vec());
+    fs.add_file("/ws/other.rs", b"pub fn other() {}\n".to_vec());
+
+    let mut app = EditorApp::new(fs.clone(), 1000, 700, 1.0);
+    let mut raster = BuiltinBitmapRasterizer;
+    let mut clip = MemoryClipboard::new();
+    let mut host = HeadlessHost::new();
+    host.stay_alive_on_close = true;
+
+    let ws = PathBuf::from("/ws");
+    app.open_folder(&ws, &mut host);
+    app.open_file(&large_path, &mut host).unwrap();
+    app.viewport.word_wrap = true;
+    app.viewport.scroll_top_line = 250;
+    app.render(&mut raster);
+
+    // Apply an unsaved edit and populate Quick Open's cached workspace file list.
+    let (l5_s, _, _) = app.doc.line_byte_range(5).unwrap();
+    app.doc.edit(l5_s, 0, "// kept ", 1, false).unwrap();
+    app.palette.open_quick_open(fs.as_ref(), Some(&ws));
+    assert_eq!(app.palette.indexed_file_count(), 2);
+
+    // Grow atlas past 256 KB to verify trim_idle_caches shrinks bloated atlases cleanly.
+    for size in [16.0f32, 24.0, 32.0, 44.0, 56.0, 68.0] {
+        for b in b'!'..=b'~' {
+            let s = [b];
+            let _ = app.atlas.get_or_rasterize(
+                &mut raster,
+                editor_platform::FontStyle::Ui,
+                size,
+                std::str::from_utf8(&s).unwrap(),
+            );
+        }
+    }
+    assert!(app.atlas.pixel_bytes() > 256 * 1024);
+
+    // While palette is open, trim_idle_caches leaves palette intact, preserves scroll & edits, and shrinks bloated atlas.
+    app.trim_idle_caches();
+    assert!(app.palette.is_open());
+    assert_eq!(app.palette.indexed_file_count(), 2);
+    assert_eq!(app.atlas.pixel_bytes(), 256 * 256);
+    assert_eq!(app.viewport.scroll_top_line, 250);
+    assert!(app.viewport.word_wrap);
+    assert!(app.doc.is_dirty());
+    assert!(app.doc.line_content(5).unwrap().starts_with("// kept "));
+
+    // Closing the palette and running CloseWindow (clean) triggers trim_idle_caches automatically!
+    app.palette.close();
+    app.doc.save(fs.as_ref(), None, false).unwrap();
+    app.handle_event(
+        InputEvent::Command(AppCommand::CloseWindow),
+        &mut raster,
+        &mut clip,
+        &mut host,
+    );
+    assert!(host.close_window_requested);
+    assert_eq!(
+        app.palette.indexed_file_count(),
+        0,
+        "CloseWindow must automatically release closed palette index"
+    );
+    // Re-rendering after trim_idle_caches refills wrap & page caches cleanly with scroll intact.
+    app.mark_dirty();
+    app.render(&mut raster);
+    assert_eq!(app.viewport.scroll_top_line, 250);
+}

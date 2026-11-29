@@ -4134,6 +4134,25 @@ impl EditorApp {
         nodes
     }
 
+    /// Reclaim purely reconstructible in-memory caches when the window is closed, hidden, or
+    /// minimized (safe across all OSes: touches zero document text, undo history, scroll/cursor
+    /// state, or open modals).
+    pub fn trim_idle_caches(&mut self) {
+        self.doc.evict_page_cache();
+        for p in &self.other_panes {
+            p.doc.evict_page_cache();
+        }
+        self.palette.trim_idle_cache();
+        self.viewport.clear_and_shrink_wrap_caches();
+        for p in &mut self.other_panes {
+            p.viewport.clear_and_shrink_wrap_caches();
+        }
+        // Keep a normal 64–128 KB ASCII atlas warm; only reset if zoom/emoji bloated it past 256 KB.
+        if self.atlas.pixel_bytes() > 256 * 1024 {
+            self.atlas.clear();
+        }
+    }
+
     /// Whether the host should keep its periodic 530 ms UI tick timer active.
     ///
     /// Returns `false` when unfocused or once the caret has settled solid after
@@ -5390,6 +5409,7 @@ impl EditorApp {
                     self.request_discard_or_run(PendingDiscardAction::CloseWindow, host);
                 } else {
                     self.save_session(host);
+                    self.trim_idle_caches();
                     host.request_close_window();
                 }
             }
@@ -7840,6 +7860,7 @@ impl EditorApp {
                     ) {
                         self.save_session(host);
                         self.gc_undo_now();
+                        self.trim_idle_caches();
                         host.request_close_window();
                     } else {
                         self.activate_buffer(dirty_id, host);
@@ -7849,6 +7870,7 @@ impl EditorApp {
                     let _ = self.sync_backups_now(host);
                     self.save_session(host);
                     self.gc_undo_now();
+                    self.trim_idle_caches();
                     host.request_close_window();
                 }
             }

@@ -1078,3 +1078,67 @@ fn audit_pass2_huge_line_window_caret_scroll_clamp_pins_and_palette() {
     // Preview draw must succeed without dropping the >4 KB single-line match.
     assert!(pal.is_open());
 }
+
+#[test]
+fn glyph_atlas_clear_shrinks_buffers_and_palette_trim_idle_respects_open_state() {
+    // 1. GlyphAtlas grows on demand and shrinks back to compact 64 KB alpha / 0 B color on clear().
+    let mut atlas = GlyphAtlas::new();
+    let mut raster = BuiltinBitmapRasterizer;
+    assert_eq!(atlas.pixel_bytes(), 256 * 256);
+
+    // Populate multiple font sizes to push alpha past its initial 64 KB buffer.
+    for size in [14.0f32, 22.0, 30.0, 40.0, 52.0, 64.0] {
+        for b in b'!'..=b'~' {
+            let s = [b];
+            let _ = atlas.get_or_rasterize(
+                &mut raster,
+                FontStyle::Ui,
+                size,
+                std::str::from_utf8(&s).unwrap(),
+            );
+        }
+    }
+    assert!(
+        atlas.pixel_bytes() > 256 * 256,
+        "multi-size glyph rasterization should grow alpha backing past 64 KB (got {})",
+        atlas.pixel_bytes()
+    );
+    atlas.clear();
+    assert_eq!(
+        atlas.pixel_bytes(),
+        256 * 256,
+        "GlyphAtlas::clear() must shrink alpha back to 64 KB and color back to 0 B"
+    );
+    // Subsequent rasterization still works cleanly after reset.
+    let g = atlas.get_or_rasterize(&mut raster, FontStyle::Ui, 24.0, "A");
+    assert!(g.width > 0 && g.height > 0);
+
+    // 2. CommandPalette::trim_idle_cache() is a no-op while open, and frees all_files when closed.
+    let fs = MemoryFileSystem::new();
+    fs.add_file("/ws/a.rs", b"fn a() {}\n".to_vec());
+    fs.add_file("/ws/b.rs", b"fn b() {}\n".to_vec());
+    let mut pal = editor_render::CommandPalette::new();
+    let ws = PathBuf::from("/ws");
+    pal.open_quick_open(&fs, Some(&ws));
+    assert_eq!(pal.indexed_file_count(), 2);
+
+    pal.trim_idle_cache();
+    assert!(pal.is_open());
+    assert_eq!(
+        pal.indexed_file_count(),
+        2,
+        "trim_idle_cache must not disturb an open palette"
+    );
+
+    pal.close();
+    assert_eq!(pal.indexed_file_count(), 2, "close keeps index warm while active");
+    pal.trim_idle_cache();
+    assert_eq!(
+        pal.indexed_file_count(),
+        0,
+        "trim_idle_cache must release cached file index when closed"
+    );
+    // Re-opening cleanly rebuilds the index.
+    pal.open_quick_open(&fs, Some(&ws));
+    assert_eq!(pal.indexed_file_count(), 2);
+}

@@ -147,6 +147,13 @@ impl Viewport {
         self.wrapped_metrics_line_count = 0;
     }
 
+    /// Release cached word-wrap layout allocations while preserving scroll and wrap state.
+    pub fn clear_and_shrink_wrap_caches(&mut self) {
+        self.clear_wrap_caches();
+        self.wrap_cache.shrink_to_fit();
+        self.wrapped_prefix.shrink_to_fit();
+    }
+
     pub fn reset_for_document(&mut self) {
         self.scroll_top_line = 0;
         self.scroll_sub_y_px = 0.0;

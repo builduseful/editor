@@ -4,6 +4,12 @@ All notable user-facing changes to `editor` are documented here.
 The workspace version in `Cargo.toml` (`[workspace.package] version`) is the
 single source of truth for `editor`, `editor-gui`, `Editor.app`, and GitHub Releases.
 
+## [0.5.2] - 2026-11-29
+
+### Changed
+- **Idle memory reclamation & glyph atlas shrinking:** `GlyphAtlas::clear()` now shrinks its alpha backing buffer back to `256×256` (`64 KB`) and frees the color emoji atlas (`0 B`) instead of retaining high-water allocations; added a cross-OS `EditorApp::trim_idle_caches()` hook invoked on window close, hide (`⌘H`), and minimize (`⌘M`) to release reconstructible page caches, closed Quick Open file lists, word-wrap caches, and oversized glyph atlases without disturbing edits, undo history, scroll position, or open modals.
+- **macOS minimize lifecycle & Objective-C size:** added `windowDidMiniaturize:` / `windowDidDeminiaturize:` parity with hide/unhide (stopping timers/FSEvents and releasing `IOSurface`s while minimized, then restoring cleanly on deminiaturize) and compiled the Objective-C adapter with `-Os`.
+
 ## [0.5.1] - 2026-11-29
 
 ### Fixed

@@ -404,6 +404,7 @@ typedef struct {
     void (*on_drag)(void* ud, uint32_t phase, float x, float y, const char* path);
     void (*on_command)(void* ud, uint32_t cmd_id);
     void (*on_will_terminate)(void* ud);
+    void (*on_trim_caches)(void* ud);
     int (*on_tick)(void* ud, uint64_t now_ms);
     // Zero-copy swapchain render: Rust paints directly into a free back-buffer IOSurface
     // with buffer-age damage tracking (zero duplicate CPU framebuffer, zero tearing/flicker).
@@ -1587,6 +1588,9 @@ void mac_activate_app(void) {
     if (g_view) {
         [g_view releaseAllSlotsAndClearLayer];
     }
+    if (self.cb.on_trim_caches && self.cb.userdata) {
+        self.cb.on_trim_caches(self.cb.userdata);
+    }
 }
 
 - (void)applicationDidUnhide:(NSNotification*)note {
@@ -1597,9 +1601,44 @@ void mac_activate_app(void) {
             [g_view scheduleRedraw];
             [g_view displayIfNeeded];
         }
-        [self startBlinkTimer];
+        if (!self.smokeMode) {
+            if (g_window.isKeyWindow) {
+                [self startBlinkTimer];
+            }
+            start_fs_watcher_stream_if_needed();
+            if (self.cb.on_fs_changed && self.cb.userdata) {
+                self.cb.on_fs_changed(self.cb.userdata, NULL, 0);
+            }
+        }
+    }
+}
+
+- (void)windowDidMiniaturize:(NSNotification*)note {
+    (void)note;
+    [self stopBlinkTimer];
+    stop_fs_watcher_stream();
+    if (g_view) {
+        [g_view releaseAllSlotsAndClearLayer];
+    }
+    if (self.cb.on_trim_caches && self.cb.userdata) {
+        self.cb.on_trim_caches(self.cb.userdata);
+    }
+}
+
+- (void)windowDidDeminiaturize:(NSNotification*)note {
+    (void)note;
+    [self recoverWindowFrameIfOffscreen];
+    if (g_view) {
+        [g_view notifyResize];
+        [g_view scheduleRedraw];
+        [g_view displayIfNeeded];
+    }
+    if (!self.smokeMode) {
+        if (g_window && g_window.isKeyWindow) {
+            [self startBlinkTimer];
+        }
         start_fs_watcher_stream_if_needed();
-        if (self.cb.on_fs_changed) {
+        if (self.cb.on_fs_changed && self.cb.userdata) {
             self.cb.on_fs_changed(self.cb.userdata, NULL, 0);
         }
     }

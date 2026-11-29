@@ -640,6 +640,17 @@ impl CommandPalette {
         self.clear_slab();
     }
 
+    /// Release the cached workspace file list while the window is closed, hidden, or minimized.
+    /// No-op while the palette modal is open so active user state is never disturbed.
+    pub fn trim_idle_cache(&mut self) {
+        if self.is_open() {
+            return;
+        }
+        self.invalidate_file_index();
+        self.all_files.clear();
+        self.all_files.shrink_to_fit();
+    }
+
     /// Current previewed file path & target line (useful for inspection & tests).
     pub fn preview_info(&self) -> Option<(&Path, usize, usize)> {
         self.preview

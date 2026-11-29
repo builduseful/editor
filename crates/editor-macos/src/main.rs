@@ -81,6 +81,7 @@ struct MacCallbacks {
     on_drag: extern "C" fn(*mut c_void, u32, f32, f32, *const c_char),
     on_command: extern "C" fn(*mut c_void, u32),
     on_will_terminate: extern "C" fn(*mut c_void),
+    on_trim_caches: extern "C" fn(*mut c_void),
     on_tick: extern "C" fn(*mut c_void, u64) -> c_int,
     on_needs_render: extern "C" fn(*mut c_void, c_int, *mut u32, *mut u32, *mut f32) -> c_int,
     on_render_into: extern "C" fn(
@@ -945,6 +946,12 @@ extern "C" fn cb_will_terminate(ud: *mut c_void) {
     }
 }
 
+extern "C" fn cb_trim_caches(ud: *mut c_void) {
+    with_bridge(ud, (), |b| {
+        b.app.trim_idle_caches();
+    });
+}
+
 extern "C" fn cb_tick(ud: *mut c_void, now_ms: u64) -> c_int {
     if ud.is_null() {
         return 0;
@@ -1572,6 +1579,7 @@ fn main() {
             on_drag: cb_drag,
             on_command: cb_command,
             on_will_terminate: cb_will_terminate,
+            on_trim_caches: cb_trim_caches,
             on_tick: cb_tick,
             on_needs_render: cb_needs_render,
             on_render_into: cb_render_into,
@@ -1654,6 +1662,7 @@ fn main() {
         on_drag: cb_drag,
         on_command: cb_command,
         on_will_terminate: cb_will_terminate,
+        on_trim_caches: cb_trim_caches,
         on_tick: cb_tick,
         on_needs_render: cb_needs_render,
         on_render_into: cb_render_into,
