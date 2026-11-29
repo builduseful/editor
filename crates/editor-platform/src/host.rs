@@ -97,6 +97,30 @@ pub trait PlatformHost {
     fn reveal_in_file_manager(&mut self, _path: &Path) -> Result<(), String> {
         Err("Reveal in file manager is unavailable".to_string())
     }
+    /// Open an external `http://` or `https://` URL in the user's default browser.
+    /// Rejects non-HTTP(S) schemes and control/whitespace characters for safety.
+    fn open_url(&mut self, _url: &str) -> Result<(), String> {
+        Err("Opening external URLs is unavailable".to_string())
+    }
+}
+
+/// Strict allowlist check for external URLs opened via `PlatformHost::open_url`.
+pub fn is_safe_external_url(url: &str) -> bool {
+    let rest = if let Some(r) = url.strip_prefix("https://") {
+        r
+    } else if let Some(r) = url.strip_prefix("http://") {
+        r
+    } else {
+        return false;
+    };
+    if rest.is_empty() || url.len() > 4096 {
+        return false;
+    }
+    if url.bytes().any(|b| b <= 0x20 || b == 0x7F) {
+        return false;
+    }
+    let host = rest.split(['/', '?', '#']).next().unwrap_or("");
+    !host.is_empty()
 }
 
 /// Default OS-idiomatic label for revealing a file or directory in the native file manager.

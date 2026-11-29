@@ -18,25 +18,29 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use editor_core::{
-    next_grapheme_boundary, next_word_boundary, prev_grapheme_boundary, prev_word_boundary,
-    word_range_at, Document, IdentityCheck, Language, LanguageRegistry, SearchMatch, SearchOptions,
+    detect_table_at, extract_code_block_body, is_in_markdown_code_fence, markdown_smart_enter,
+    markdown_toggle_checkbox, next_grapheme_boundary, next_word_boundary, parse_table_cells,
+    prev_grapheme_boundary, prev_word_boundary, table_cell_index_at, table_insert_column,
+    table_insert_row, table_key_action, word_range_at, Document, IdentityCheck, Language,
+    LanguageRegistry, MdEdit, MdSmartEnter, MdTableAction, MdTableKey, SearchMatch, SearchOptions,
     TokenKind,
 };
 use editor_platform::{
-    display_path_string, AppCommand, Clipboard, ConfirmChoice, CursorShape, DragPhase, FileSystem,
-    FontStyle, Framebuffer, GlyphRasterizer, InputEvent, Key, Modifiers, MouseButton, PixelRect,
-    PlatformHost, SurfaceMut, SystemTheme, ThemePreference,
+    display_path_string, is_safe_external_url, AppCommand, Clipboard, ConfirmChoice, CursorShape,
+    DragPhase, FileSystem, FontStyle, Framebuffer, GlyphRasterizer, InputEvent, Key, Modifiers,
+    MouseButton, PixelRect, PlatformHost, SurfaceMut, SystemTheme, ThemePreference,
 };
 use editor_render::{
     chrome::{draw_status_bar, status_bar_height_px},
     parse_mono_style, tab_strip_height_px, A11yNode, A11yRole, ActionToast, Color, CommandPalette,
-    ConfirmModal, ContextMenu, ContextMenuEntry, FindBarAction, FindBarState, GlyphAtlas,
-    GotoLineState, ImeComposition, Painter, PaletteAction, PaletteOpenTarget, PinsAction,
-    PinsOverlay, ScrollbarHit, ShortcutsAction, ShortcutsOverlay, Sidebar, SidebarAction,
-    SidebarBadge, SidebarContextAction, SidebarHit, SidebarPromptAction, SidebarPromptKind,
-    SidebarSide, StatusBarData, StripDropTarget, SyntaxPalette, SyntaxStylePreference,
-    SyntaxThemeConfig, SyntaxThemePreset, TabStrip, TabStripHit, Theme, ToastHit, TokenOverride,
-    Viewport, SIDEBAR_AUTO_MINIMIZE_WIDTH_PT,
+    ConfirmModal, ContextMenu, ContextMenuEntry, FileViewKind, FindBarAction, FindBarState,
+    GlyphAtlas, GotoLineState, ImeComposition, MarkdownHitKind, OverlayScrollbarHit, Painter,
+    PaletteAction, PaletteOpenTarget, PinsAction, PinsOverlay, ScrollbarHit, ShortcutsAction,
+    ShortcutsOverlay, Sidebar, SidebarAction, SidebarBadge, SidebarContextAction, SidebarHit,
+    SidebarPromptAction, SidebarPromptKind, SidebarSide, SpecializedView, StatusBarData,
+    StripDropTarget, SyntaxPalette, SyntaxStylePreference, SyntaxThemeConfig, SyntaxThemePreset,
+    TabStrip, TabStripHit, Theme, ToastHit, TokenOverride, ViewMode, Viewport,
+    SIDEBAR_AUTO_MINIMIZE_WIDTH_PT,
 };
 
 use fs_undo::{
@@ -130,6 +134,8 @@ pub struct PaneState {
     pub extra_cursors: Vec<(u64, u64)>,
     preferred_x_px: Option<f32>,
     pub viewport: Viewport,
+    pub view_mode: ViewMode,
+    pub specialized_view: Option<SpecializedView>,
     pub search_matches: Vec<SearchMatch>,
     pub active_match: Option<usize>,
 }
@@ -148,9 +154,41 @@ impl PaneState {
             extra_cursors: Vec::new(),
             preferred_x_px: None,
             viewport: vp,
+            view_mode: ViewMode::Source,
+            specialized_view: None,
             search_matches: Vec::new(),
             active_match: None,
         }
+    }
+
+    fn sync_view_mode(&mut self, explicit: Option<ViewMode>) {
+        if let Some(kind) = FileViewKind::for_path(self.doc.path()) {
+            let mode = explicit.unwrap_or_else(|| kind.default_mode());
+            self.view_mode = mode;
+            if mode == ViewMode::Specialized {
+                if self.specialized_view.as_ref().map(|v| v.kind()) != Some(kind) {
+                    self.specialized_view = Some(SpecializedView::new(kind));
+                }
+            } else {
+                self.specialized_view = None;
+            }
+        } else {
+            self.view_mode = ViewMode::Source;
+            self.specialized_view = None;
+        }
+    }
+
+    fn is_markdown_live_active(&self) -> bool {
+        self.view_mode == ViewMode::Specialized
+            && FileViewKind::for_path(self.doc.path()) == Some(FileViewKind::Markdown)
+    }
+
+    fn view_toggle_label(&self) -> Option<&'static str> {
+        let kind = FileViewKind::for_path(self.doc.path())?;
+        Some(match self.view_mode {
+            ViewMode::Specialized => "Source",
+            ViewMode::Source => kind.specialized_label(),
+        })
     }
 
     fn selection(&self) -> Option<(u64, u64)> {
@@ -270,6 +308,10 @@ pub struct EditorApp {
     /// `true` if the user explicitly expanded the sidebar while the window was narrow.
     sidebar_manual_override_small: bool,
     pub viewport: Viewport,
+    /// Active pane's File-Type View mode (`Source` or `Specialized`, e.g. Markdown Live Preview).
+    pub view_mode: ViewMode,
+    /// Lazy specialized view state for the active pane (`None` for Source/non-matching files).
+    pub specialized_view: Option<SpecializedView>,
     /// Inactive panes (0–3). `self.doc`/`self.viewport` ALWAYS hold the active pane.
     pub other_panes: Vec<PaneState>,
     /// Stable id of the active pane (its slot lives in `arrangement`).
@@ -412,6 +454,8 @@ impl EditorApp {
             sidebar_auto_minimized: false,
             sidebar_manual_override_small: false,
             viewport: Viewport::new(),
+            view_mode: ViewMode::Source,
+            specialized_view: None,
             other_panes: Vec::new(),
             active_id: 1,
             next_pane_id: 2,
@@ -699,6 +743,321 @@ impl EditorApp {
                     sec.viewport.scroll_x_px = 0.0;
                 }
             }
+        }
+        self.sync_active_view_mode();
+    }
+
+    /// Active file's registered specialized view kind (`Some(FileViewKind::Markdown)` for `.md`).
+    pub fn active_file_view_kind(&self) -> Option<FileViewKind> {
+        FileViewKind::for_path(self.doc.path())
+    }
+
+    /// True when the active pane is rendering Markdown Live Preview.
+    pub fn is_markdown_live_active(&self) -> bool {
+        self.view_mode == ViewMode::Specialized
+            && self.active_file_view_kind() == Some(FileViewKind::Markdown)
+    }
+
+    /// Quiet label shown on the active pane's toggle button (`"Source"` when in Live Preview,
+    /// `"Preview"` when in Source), or `None` when the file has no specialized view.
+    pub fn active_view_toggle_label(&self) -> Option<&'static str> {
+        let kind = self.active_file_view_kind()?;
+        Some(match self.view_mode {
+            ViewMode::Specialized => "Source",
+            ViewMode::Source => kind.specialized_label(),
+        })
+    }
+
+    /// Reconcile active pane `view_mode` and lazy `specialized_view` with `self.doc.path()` and
+    /// any explicit per-buffer preference stored in `WorkingSet`.
+    fn sync_active_view_mode(&mut self) {
+        if let Some(kind) = FileViewKind::for_path(self.doc.path()) {
+            let explicit = self
+                .working_set
+                .get_meta(self.active_buf_id)
+                .and_then(|m| m.view_mode);
+            let mode = explicit.unwrap_or_else(|| kind.default_mode());
+            self.view_mode = mode;
+            if mode == ViewMode::Specialized {
+                if self.specialized_view.as_ref().map(|v| v.kind()) != Some(kind) {
+                    self.specialized_view = Some(SpecializedView::new(kind));
+                }
+            } else {
+                self.specialized_view = None;
+            }
+        } else {
+            self.view_mode = ViewMode::Source;
+            self.specialized_view = None;
+        }
+    }
+
+    /// Explicitly set the active pane's view mode (e.g. `Source` or `Specialized`).
+    pub fn set_active_view_mode(&mut self, mode: ViewMode, host: &mut dyn PlatformHost) {
+        let Some(kind) = self.active_file_view_kind() else {
+            return;
+        };
+        if self.view_mode == mode {
+            return;
+        }
+        self.view_mode = mode;
+        if mode == ViewMode::Specialized {
+            self.specialized_view = Some(SpecializedView::new(kind));
+        } else {
+            self.specialized_view = None;
+        }
+        if let Some(meta) = self.working_set.get_meta_mut(self.active_buf_id) {
+            meta.view_mode = Some(mode);
+        }
+        // Keep `scroll_top_line` anchored across modes; clear sub-line offset to avoid mismatch.
+        self.viewport.scroll_sub_y_px = 0.0;
+        self.viewport.scroll_x_px = 0.0;
+        self.preferred_x_px = None;
+        self.mark_dirty();
+        host.request_redraw();
+    }
+
+    /// Toggle between Source and the active file's specialized view (`⌥⌘E`).
+    pub fn toggle_view_mode(&mut self, host: &mut dyn PlatformHost) {
+        if self.active_file_view_kind().is_none() {
+            self.set_notice("No specialized view for this file type", false);
+            host.request_redraw();
+            return;
+        }
+        let next = self.view_mode.toggle();
+        self.set_active_view_mode(next, host);
+    }
+
+    /// Independently toggle a specific split pane between Source and its specialized view.
+    fn toggle_pane_view_mode(&mut self, pane_id: PaneId, host: &mut dyn PlatformHost) {
+        if pane_id == self.active_id {
+            self.toggle_view_mode(host);
+            return;
+        }
+        if let Some(sec) = self.other_panes.iter_mut().find(|p| p.id == pane_id) {
+            if let Some(kind) = FileViewKind::for_path(sec.doc.path()) {
+                let next = sec.view_mode.toggle();
+                sec.view_mode = next;
+                sec.specialized_view = if next == ViewMode::Specialized {
+                    Some(SpecializedView::new(kind))
+                } else {
+                    None
+                };
+                sec.viewport.scroll_sub_y_px = 0.0;
+                sec.viewport.scroll_x_px = 0.0;
+                self.mark_dirty();
+                host.request_redraw();
+            }
+        }
+    }
+
+    /// Ensure the active caret is visible in whichever view (`Source` or `MarkdownLiveView`) is active.
+    fn ensure_active_caret_visible(&mut self, rasterizer: &mut dyn GlyphRasterizer) {
+        self.ensure_active_offset_visible(self.caret, rasterizer);
+    }
+
+    fn ensure_active_offset_visible(&mut self, offset: u64, rasterizer: &mut dyn GlyphRasterizer) {
+        let scale = self.framebuffer.scale;
+        if self.is_markdown_live_active() {
+            let rect = self.layout.viewport;
+            let theme = self.active_theme();
+            if let Some(SpecializedView::Markdown(ref mut md)) = self.specialized_view {
+                md.ensure_caret_visible(
+                    &mut self.doc,
+                    &mut self.viewport,
+                    rect,
+                    scale,
+                    self.anchor,
+                    offset,
+                    &self.extra_cursors,
+                    &theme,
+                    &mut self.atlas,
+                    rasterizer,
+                );
+            }
+        } else {
+            let metrics = self.doc_metrics(rasterizer);
+            self.viewport
+                .ensure_caret_visible(&mut self.doc, offset, metrics, scale);
+        }
+    }
+
+    /// Toggle a Markdown task checkbox (`- [ ]` <-> `- [x]`) on `line` as a single-byte undoable
+    /// edit. The caret and scroll position stay put: clicking a box only flips the box.
+    fn toggle_markdown_checkbox(&mut self, line: usize, host: &mut dyn PlatformHost) {
+        let Some(text) = self.doc.line_content(line) else {
+            return;
+        };
+        let Some((col_byte, next_byte)) = markdown_toggle_checkbox(&text) else {
+            return;
+        };
+        let Some((ls, _, _)) = self.doc.line_byte_range(line) else {
+            return;
+        };
+        let repl = if next_byte == b'x' { "x" } else { " " };
+        let edit_off = ls + col_byte as u64;
+        self.doc.break_undo_coalescing();
+        if self.doc.edit(edit_off, 1, repl, self.now_ms, false).is_ok() {
+            self.doc.break_undo_coalescing();
+            self.after_document_mutated_in_place(host);
+        }
+    }
+
+    /// Copy the body of the fenced code block opened at `open_line` (fences excluded).
+    fn copy_markdown_code_block(
+        &mut self,
+        open_line: usize,
+        clipboard: &mut dyn Clipboard,
+        host: &mut dyn PlatformHost,
+    ) {
+        let Some(body) = extract_code_block_body(&mut self.doc, open_line) else {
+            return;
+        };
+        clipboard.set_text(&body);
+        if let Some(SpecializedView::Markdown(ref mut md)) = self.specialized_view {
+            md.mark_code_block_copied(open_line);
+        }
+        self.mark_dirty_rect(self.layout.viewport);
+        host.request_redraw();
+    }
+
+    /// Apply a structural Markdown edit (table rows/columns/keys) as one undo step, landing the
+    /// caret where the edit says.
+    fn apply_markdown_edit(
+        &mut self,
+        edit: MdEdit,
+        rasterizer: &mut dyn GlyphRasterizer,
+        host: &mut dyn PlatformHost,
+    ) {
+        self.doc.break_undo_coalescing();
+        if self
+            .doc
+            .edit(edit.start, edit.removed, &edit.text, self.now_ms, false)
+            .is_ok()
+        {
+            self.doc.break_undo_coalescing();
+            self.extra_cursors.clear();
+            self.caret = edit.caret.min(self.doc.len_bytes());
+            self.anchor = self.caret;
+            self.preferred_x_px = None;
+            self.after_document_mutated(rasterizer, host);
+        }
+    }
+
+    /// Live Preview table navigation for a single caret: `Tab` / `Shift+Tab` move between cells
+    /// and `Enter` moves down a row, growing or ending the table at its last row. Returns
+    /// `false` when the caret is not in a rendered table row, so normal key handling runs.
+    fn try_markdown_table_key(
+        &mut self,
+        key: MdTableKey,
+        rasterizer: &mut dyn GlyphRasterizer,
+        host: &mut dyn PlatformHost,
+    ) -> bool {
+        if !self.caret_in_rendered_table_row() {
+            return false;
+        }
+        let (line, col) = self.doc.byte_to_line_col(self.caret);
+        let Some(tbl) = detect_table_at(&mut self.doc, line) else {
+            return false;
+        };
+        match table_key_action(&mut self.doc, &tbl, line, col, key) {
+            MdTableAction::MoveTo(offset) => {
+                self.caret = offset;
+                self.anchor = offset;
+                self.ensure_active_caret_visible(rasterizer);
+                self.mark_dirty();
+                host.request_redraw();
+                true
+            }
+            MdTableAction::Edit(edit) => {
+                self.apply_markdown_edit(edit, rasterizer, host);
+                true
+            }
+            MdTableAction::Ignore => false,
+        }
+    }
+
+    /// True when Live Preview is active and a lone caret (no selection) sits in a rendered table
+    /// row — the separator row, shown raw while edited, does not count.
+    fn caret_in_rendered_table_row(&mut self) -> bool {
+        if !self.is_markdown_live_active() || !self.extra_cursors.is_empty() || self.anchor != self.caret {
+            return false;
+        }
+        let (line, _) = self.doc.byte_to_line_col(self.caret);
+        if !self.doc.line_content(line).is_some_and(|t| t.contains('|')) {
+            return false;
+        }
+        detect_table_at(&mut self.doc, line).is_some_and(|t| line != t.sep_line)
+    }
+
+    /// `+ Row` / `+ Col` on the table starting at `start_line`: insert next to the caret's
+    /// cell (the actions only show while the caret is in that table).
+    fn markdown_table_insert(
+        &mut self,
+        start_line: usize,
+        column: bool,
+        rasterizer: &mut dyn GlyphRasterizer,
+        host: &mut dyn PlatformHost,
+    ) {
+        let Some(tbl) = detect_table_at(&mut self.doc, start_line) else {
+            return;
+        };
+        let (mut line, mut col) = self.doc.byte_to_line_col(self.caret);
+        if !(tbl.start_line..=tbl.end_line).contains(&line) || line == tbl.sep_line {
+            (line, col) = (tbl.end_line, 0);
+        }
+        let edit = if column {
+            table_insert_column(&mut self.doc, &tbl, line, col)
+        } else {
+            let text = self.doc.line_content(line).unwrap_or_default();
+            let cell = table_cell_index_at(&parse_table_cells(&text), col);
+            table_insert_row(&mut self.doc, &tbl, line, cell)
+        };
+        if let Some(edit) = edit {
+            self.apply_markdown_edit(edit, rasterizer, host);
+        }
+    }
+
+    /// Follow a Markdown link (`⌘+Click`): open `http(s)://` in browser, or resolve relative file paths in editor.
+    fn open_markdown_link(&mut self, url: &str, host: &mut dyn PlatformHost) {
+        let trimmed = url.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        if is_safe_external_url(trimmed) {
+            if let Err(err) = host.open_url(trimmed) {
+                self.set_notice(err, true);
+                host.request_redraw();
+            }
+            return;
+        }
+        // Reject other URI schemes (e.g. `file://`, `javascript:`) for safety.
+        if trimmed.contains("://") || trimmed.starts_with("javascript:") || trimmed.starts_with("mailto:") {
+            self.set_notice("Unsupported link scheme", true);
+            host.request_redraw();
+            return;
+        }
+        let path_part = trimmed.split('#').next().unwrap_or("").trim();
+        if path_part.is_empty() {
+            return;
+        }
+        let base_dir = self
+            .doc
+            .path()
+            .and_then(|p| p.parent())
+            .map(Path::to_path_buf)
+            .or_else(|| self.sidebar.root().map(Path::to_path_buf));
+        let candidate = if Path::new(path_part).is_absolute() {
+            PathBuf::from(path_part)
+        } else if let Some(dir) = base_dir {
+            dir.join(path_part)
+        } else {
+            PathBuf::from(path_part)
+        };
+        if self.fs.stat(&candidate).is_ok() {
+            let _ = self.open_file_with_mode(&candidate, OpenMode::Keep, host);
+        } else {
+            self.set_notice(format!("Linked file not found: {path_part}"), true);
+            host.request_redraw();
         }
     }
 
@@ -2100,6 +2459,7 @@ impl EditorApp {
         self.preferred_x_px = None;
         self.viewport.reset_for_document();
         self.viewport.word_wrap = self.effective_word_wrap(None);
+        self.sync_active_view_mode();
         self.search_matches.clear();
         self.active_match = None;
     }
@@ -2179,6 +2539,7 @@ impl EditorApp {
                         app.viewport.scroll_sub_y_px = suby;
                         app.viewport.scroll_x_px = sx;
                         app.viewport.word_wrap = app.effective_word_wrap(None);
+                        app.sync_active_view_mode();
                         app.working_set.update_meta(id, None, fname, true);
                         app.working_set.set_draft_state(id, Some(*draft_id), gen);
                         app.working_set.set_undo_sig(id, undo_sig);
@@ -2253,6 +2614,7 @@ impl EditorApp {
                         app.viewport.scroll_sub_y_px = suby;
                         app.viewport.scroll_x_px = sx;
                         app.viewport.word_wrap = app.effective_word_wrap(doc_path.as_deref());
+                        app.sync_active_view_mode();
                         app.working_set.update_meta(id, doc_path, fname, dirty);
                         if let Some(did) = draft_id_opt {
                             app.working_set.set_draft_state(id, Some(did), gen);
@@ -2570,6 +2932,7 @@ impl EditorApp {
             self.viewport.scroll_sub_y_px = parked.scroll_sub_y_px;
             self.viewport.scroll_x_px = parked.scroll_x_px;
             self.viewport.word_wrap = self.effective_word_wrap(self.doc.path());
+            self.sync_active_view_mode();
             self.search_matches.clear();
             self.active_match = None;
             return true;
@@ -2595,6 +2958,7 @@ impl EditorApp {
         self.preferred_x_px = None;
         self.viewport.reset_for_document();
         self.viewport.word_wrap = self.effective_word_wrap(self.doc.path());
+        self.sync_active_view_mode();
         self.search_matches.clear();
         self.active_match = None;
         true
@@ -2704,6 +3068,7 @@ impl EditorApp {
             self.preferred_x_px = None;
             self.viewport.reset_for_document();
             self.viewport.word_wrap = self.effective_word_wrap(doc_path.as_deref());
+            self.sync_active_view_mode();
             self.search_matches.clear();
             self.active_match = None;
             self.working_set
@@ -2747,6 +3112,7 @@ impl EditorApp {
             self.preferred_x_px = None;
             self.viewport.reset_for_document();
             self.viewport.word_wrap = self.effective_word_wrap(doc_path.as_deref());
+            self.sync_active_view_mode();
             self.search_matches.clear();
             self.active_match = None;
             new_id
@@ -2813,6 +3179,7 @@ impl EditorApp {
         self.preferred_x_px = None;
         self.viewport.reset_for_document();
         self.viewport.word_wrap = self.effective_word_wrap(None);
+        self.sync_active_view_mode();
         self.search_matches.clear();
         self.active_match = None;
         if self.find_bar.visible {
@@ -3195,6 +3562,7 @@ impl EditorApp {
                 self.effective_word_wrap(doc.path()),
             );
             pane.doc = doc;
+            pane.sync_view_mode(None);
             if let Some(view) = view_opt {
                 Self::apply_view_pos(
                     &mut pane.doc,
@@ -3223,6 +3591,8 @@ impl EditorApp {
             pane.viewport.scroll_top_line = parked.scroll_top_line;
             pane.viewport.scroll_sub_y_px = parked.scroll_sub_y_px;
             pane.viewport.scroll_x_px = parked.scroll_x_px;
+            let explicit = self.working_set.get_meta(buf_id).and_then(|m| m.view_mode);
+            pane.sync_view_mode(explicit);
             return Ok(pane);
         }
         let path_opt = if buf_id == self.active_buf_id {
@@ -3277,6 +3647,8 @@ impl EditorApp {
             }
         }
         pane.viewport.word_wrap = self.effective_word_wrap(pane.doc.path());
+        let explicit = self.working_set.get_meta(buf_id).and_then(|m| m.view_mode);
+        pane.sync_view_mode(explicit);
         Ok(pane)
     }
 
@@ -3510,6 +3882,8 @@ impl EditorApp {
         std::mem::swap(&mut self.extra_cursors, &mut other.extra_cursors);
         std::mem::swap(&mut self.preferred_x_px, &mut other.preferred_x_px);
         std::mem::swap(&mut self.viewport, &mut other.viewport);
+        std::mem::swap(&mut self.view_mode, &mut other.view_mode);
+        std::mem::swap(&mut self.specialized_view, &mut other.specialized_view);
         std::mem::swap(&mut self.search_matches, &mut other.search_matches);
         std::mem::swap(&mut self.active_match, &mut other.active_match);
         std::mem::swap(&mut self.active_id, &mut other.id);
@@ -3857,6 +4231,13 @@ impl EditorApp {
                 .filter(|d| d.started)
                 .and_then(|d| d.strip_drop.map(|(_, ix)| ix));
             let minimized_sidebar_side = (!self.sidebar.is_visible()).then_some(self.sidebar.side());
+            // Show the quiet File-Type View toggle pill in the Tab Strip when 1 pane (or zoomed);
+            // in split mode, each matching pane's 24pt header displays its own independent toggle!
+            let view_toggle_label = if !is_split || self.zoomed {
+                self.active_view_toggle_label()
+            } else {
+                None
+            };
             self.tab_strip.draw(
                 &mut painter,
                 layout.tab_strip,
@@ -3866,6 +4247,7 @@ impl EditorApp {
                 merge_active,
                 drop_ix,
                 minimized_sidebar_side,
+                view_toggle_label,
                 &theme,
                 &mut self.atlas,
                 rasterizer,
@@ -3905,67 +4287,119 @@ impl EditorApp {
             }
             if pr.id == self.active_id {
                 if show_pane_headers && !pr.header.intersect(effective_clip).is_empty() {
+                    let toggle_lbl = self.active_view_toggle_label();
                     draw_pane_header(
                         &mut painter,
                         pr.header,
                         self.doc.file_name(),
                         self.doc.is_dirty(),
                         true,
+                        toggle_lbl,
                         &theme,
                         &mut self.atlas,
                         rasterizer,
                     );
                 }
                 if !pr.body.intersect(effective_clip).is_empty() {
-                    self.viewport.draw(
-                        &mut painter,
-                        pr.body,
-                        &mut self.doc,
-                        self.caret,
-                        sel,
-                        &self.search_matches,
-                        self.active_match,
-                        matching_brackets,
-                        &self.ime,
-                        self.caret_visible,
-                        doc_focused,
-                        &theme,
-                        &mut self.atlas,
-                        rasterizer,
-                    );
+                    if self.is_markdown_live_active() {
+                        if self.specialized_view.is_none() {
+                            self.specialized_view = Some(SpecializedView::new(FileViewKind::Markdown));
+                        }
+                        if let Some(SpecializedView::Markdown(ref mut md)) = self.specialized_view {
+                            md.draw(
+                                &mut painter,
+                                pr.body,
+                                &mut self.doc,
+                                &mut self.viewport,
+                                self.anchor,
+                                self.caret,
+                                self.caret_visible,
+                                doc_focused,
+                                &self.search_matches,
+                                self.active_match,
+                                Some(&self.ime),
+                                &theme,
+                                &mut self.atlas,
+                                rasterizer,
+                            );
+                        }
+                    } else {
+                        self.viewport.draw(
+                            &mut painter,
+                            pr.body,
+                            &mut self.doc,
+                            self.caret,
+                            sel,
+                            &self.search_matches,
+                            self.active_match,
+                            matching_brackets,
+                            &self.ime,
+                            self.caret_visible,
+                            doc_focused,
+                            &theme,
+                            &mut self.atlas,
+                            rasterizer,
+                        );
+                    }
                     self.ime.caret_rect_px = self.viewport.last_caret_rect;
                 }
             } else if let Some(sec) = self.other_panes.iter_mut().find(|p| p.id == pr.id) {
                 if show_pane_headers && !pr.header.intersect(effective_clip).is_empty() {
+                    let toggle_lbl = sec.view_toggle_label();
                     draw_pane_header(
                         &mut painter,
                         pr.header,
                         sec.doc.file_name(),
                         sec.doc.is_dirty(),
                         false,
+                        toggle_lbl,
                         &theme,
                         &mut self.atlas,
                         rasterizer,
                     );
                 }
                 if !pr.body.intersect(effective_clip).is_empty() {
-                    let sec_sel = sec.selection();
-                    sec.viewport.draw(
-                        &mut painter,
-                        pr.body,
-                        &mut sec.doc,
-                        sec.caret,
-                        sec_sel,
-                        &sec.search_matches,
-                        sec.active_match,
-                        None,
-                        &ImeComposition::default(),
-                        false,
-                        false,
-                        &theme,
-                        &mut self.atlas,
-                        rasterizer,
-                    );
+                    if sec.is_markdown_live_active() {
+                        if sec.specialized_view.is_none() {
+                            sec.specialized_view = Some(SpecializedView::new(FileViewKind::Markdown));
+                        }
+                        if let Some(SpecializedView::Markdown(ref mut md)) = sec.specialized_view {
+                            md.draw(
+                                &mut painter,
+                                pr.body,
+                                &mut sec.doc,
+                                &mut sec.viewport,
+                                sec.anchor,
+                                sec.caret,
+                                false,
+                                false,
+                                &sec.search_matches,
+                                sec.active_match,
+                                None,
+                                &theme,
+                                &mut self.atlas,
+                                rasterizer,
+                            );
+                        }
+                    } else {
+                        let sec_sel = sec.selection();
+                        sec.viewport.draw(
+                            &mut painter,
+                            pr.body,
+                            &mut sec.doc,
+                            sec.caret,
+                            sec_sel,
+                            &sec.search_matches,
+                            sec.active_match,
+                            None,
+                            &ImeComposition::default(),
+                            false,
+                            false,
+                            &theme,
+                            &mut self.atlas,
+                            rasterizer,
+                        );
+                    }
                 }
             }
         }
@@ -3988,6 +4422,9 @@ impl EditorApp {
         // 5. Status bar
         if !layout.status_bar.intersect(effective_clip).is_empty() {
             let vim_badge_owned = self.vim.status_badge();
+            let view_mode_tag = self
+                .active_file_view_kind()
+                .map(|k| k.status_tag(self.view_mode));
             let status_data = StatusBarData {
                 file_label: self.doc.file_name(),
                 dirty: self.doc.is_dirty(),
@@ -4002,6 +4439,7 @@ impl EditorApp {
                 notice,
                 vim_badge: vim_badge_owned.as_deref(),
                 git_branch: self.git_branch.as_deref(),
+                view_mode_tag,
             };
             draw_status_bar(
                 &mut painter,
@@ -4144,8 +4582,14 @@ impl EditorApp {
         }
         self.palette.trim_idle_cache();
         self.viewport.clear_and_shrink_wrap_caches();
+        if let Some(SpecializedView::Markdown(ref mut md)) = self.specialized_view {
+            md.clear_caches();
+        }
         for p in &mut self.other_panes {
             p.viewport.clear_and_shrink_wrap_caches();
+            if let Some(SpecializedView::Markdown(ref mut md)) = p.specialized_view {
+                md.clear_caches();
+            }
         }
         // Keep a normal 64–128 KB ASCII atlas warm; only reset if zoom/emoji bloated it past 256 KB.
         if self.atlas.pixel_bytes() > 256 * 1024 {
@@ -4720,8 +5164,18 @@ impl EditorApp {
                     self.dragging_sidebar_edge = false;
                     self.dragging_divider = None;
                     self.viewport.end_scrollbar_drag();
+                    if let Some(SpecializedView::Markdown(ref mut md)) = self.specialized_view {
+                        if md.scrollbar.end_drag() {
+                            self.mark_dirty_rect(self.layout.viewport);
+                            host.request_redraw();
+                        }
+                    }
                     self.viewport.v_bar_hovered = false;
                     self.viewport.h_bar_hovered = false;
+                    if let Some(SpecializedView::Markdown(ref mut md)) = self.specialized_view {
+                        md.scrollbar.end_drag();
+                        md.scrollbar.clear_hover();
+                    }
                     // Event-driven Hot Exit & session flush on focus loss (0.00% idle CPU).
                     match self.sync_backups_now(host) {
                         Ok(_) => {}
@@ -4806,7 +5260,7 @@ impl EditorApp {
                 self.caret_visible = true;
                 self.last_blink_ms = self.now_ms;
                 if button == MouseButton::Left {
-                    self.handle_mouse_down(x_px, y_px, click_count, mods, rasterizer, host);
+                    self.handle_mouse_down(x_px, y_px, click_count, mods, rasterizer, clipboard, host);
                 } else if button == MouseButton::Right {
                     if self.drag.is_some() {
                         self.cancel_drag(host);
@@ -4840,6 +5294,12 @@ impl EditorApp {
                     self.dragging_sidebar_edge = false;
                     self.dragging_divider = None;
                     self.viewport.end_scrollbar_drag();
+                    if let Some(SpecializedView::Markdown(ref mut md)) = self.specialized_view {
+                        if md.scrollbar.end_drag() {
+                            self.mark_dirty_rect(self.layout.viewport);
+                            host.request_redraw();
+                        }
+                    }
                     if released_edge {
                         self.mark_dirty_rect(self.layout.sidebar);
                         host.request_redraw();
@@ -6097,9 +6557,7 @@ impl EditorApp {
             self.extra_cursors.clear();
             self.preferred_x_px = None;
             self.sidebar.set_focused(false);
-            let m = self.doc_metrics(rasterizer);
-            self.viewport
-                .ensure_caret_visible(&mut self.doc, self.caret, m, self.framebuffer.scale);
+            self.ensure_active_caret_visible(rasterizer);
             self.mark_dirty();
             host.request_redraw();
         }
@@ -7489,9 +7947,7 @@ impl EditorApp {
                 self.viewport.scroll_top_line = clamped.saturating_sub(6);
                 self.viewport.scroll_sub_y_px = 0.0;
             }
-            let m = self.doc_metrics(rasterizer);
-            self.viewport
-                .ensure_caret_visible(&mut self.doc, self.caret, m, self.framebuffer.scale);
+            self.ensure_active_caret_visible(rasterizer);
         }
     }
 
@@ -8313,6 +8769,9 @@ impl EditorApp {
                 self.mark_dirty();
                 host.request_redraw();
             }
+            AppCommand::ToggleViewMode => {
+                self.toggle_view_mode(host);
+            }
             AppCommand::CheckForUpdates => {
                 self.check_for_updates(true, host);
             }
@@ -9031,8 +9490,7 @@ impl EditorApp {
                         self.anchor = self.caret;
                     }
                 }
-                self.viewport
-                    .ensure_caret_visible(&mut self.doc, self.caret, metrics, scale);
+                self.ensure_active_caret_visible(rasterizer);
                 self.mark_dirty();
                 host.request_redraw();
             }
@@ -9060,8 +9518,7 @@ impl EditorApp {
                         self.anchor = self.caret;
                     }
                 }
-                self.viewport
-                    .ensure_caret_visible(&mut self.doc, self.caret, metrics, scale);
+                self.ensure_active_caret_visible(rasterizer);
                 self.mark_dirty();
                 host.request_redraw();
             }
@@ -9071,13 +9528,12 @@ impl EditorApp {
                     self.caret = 0;
                     self.preferred_x_px = None;
                 } else {
-                    self.move_vertical(-1, metrics);
+                    self.move_vertical(-1, metrics, rasterizer);
                 }
                 if !mods.shift {
                     self.anchor = self.caret;
                 }
-                self.viewport
-                    .ensure_caret_visible(&mut self.doc, self.caret, metrics, scale);
+                self.ensure_active_caret_visible(rasterizer);
                 self.mark_dirty();
                 host.request_redraw();
             }
@@ -9088,13 +9544,12 @@ impl EditorApp {
                     self.caret = self.doc.len_bytes();
                     self.preferred_x_px = None;
                 } else {
-                    self.move_vertical(1, metrics);
+                    self.move_vertical(1, metrics, rasterizer);
                 }
                 if !mods.shift {
                     self.anchor = self.caret;
                 }
-                self.viewport
-                    .ensure_caret_visible(&mut self.doc, self.caret, metrics, scale);
+                self.ensure_active_caret_visible(rasterizer);
                 self.mark_dirty();
                 host.request_redraw();
             }
@@ -9111,8 +9566,7 @@ impl EditorApp {
                 if !mods.shift {
                     self.anchor = self.caret;
                 }
-                self.viewport
-                    .ensure_caret_visible(&mut self.doc, self.caret, metrics, scale);
+                self.ensure_active_caret_visible(rasterizer);
                 self.mark_dirty();
                 host.request_redraw();
             }
@@ -9130,32 +9584,29 @@ impl EditorApp {
                 if !mods.shift {
                     self.anchor = self.caret;
                 }
-                self.viewport
-                    .ensure_caret_visible(&mut self.doc, self.caret, metrics, scale);
+                self.ensure_active_caret_visible(rasterizer);
                 self.mark_dirty();
                 host.request_redraw();
             }
             Key::PageUp => {
                 self.doc.break_undo_coalescing();
                 let page = (self.layout.viewport.h / metrics.line_height.max(1) as i32).max(1) as isize;
-                self.move_vertical(-page, metrics);
+                self.move_vertical(-page, metrics, rasterizer);
                 if !mods.shift {
                     self.anchor = self.caret;
                 }
-                self.viewport
-                    .ensure_caret_visible(&mut self.doc, self.caret, metrics, scale);
+                self.ensure_active_caret_visible(rasterizer);
                 self.mark_dirty();
                 host.request_redraw();
             }
             Key::PageDown => {
                 self.doc.break_undo_coalescing();
                 let page = (self.layout.viewport.h / metrics.line_height.max(1) as i32).max(1) as isize;
-                self.move_vertical(page, metrics);
+                self.move_vertical(page, metrics, rasterizer);
                 if !mods.shift {
                     self.anchor = self.caret;
                 }
-                self.viewport
-                    .ensure_caret_visible(&mut self.doc, self.caret, metrics, scale);
+                self.ensure_active_caret_visible(rasterizer);
                 self.mark_dirty();
                 host.request_redraw();
             }
@@ -9219,11 +9670,50 @@ impl EditorApp {
             }
             Key::Enter => {
                 self.preferred_x_px = None;
+                if !mods.shift
+                    && !mods.alt
+                    && self.try_markdown_table_key(MdTableKey::NextRow, rasterizer, host)
+                {
+                    return;
+                }
                 let (start, removed) = self
                     .selection()
                     .map(|(a, b)| (a, b - a))
                     .unwrap_or((self.caret, 0));
                 let (line, col) = self.doc.byte_to_line_col(start);
+                // Fenced-code-aware smart Markdown Enter (continues lists/tasks/blockquotes outside
+                // code fences, clears empty prefixes cleanly, preserves code auto-indent inside fences).
+                if removed == 0 && self.doc.language().id() == "markdown" {
+                    let in_fence = is_in_markdown_code_fence(self.doc.line_syntax_start_state(line));
+                    let line_str = self.doc.line_content(line).unwrap_or_default();
+                    if let Some(md_enter) = markdown_smart_enter(&line_str, col, in_fence) {
+                        match md_enter {
+                            MdSmartEnter::ClearPrefix {
+                                replace_start,
+                                replace_end,
+                            } => {
+                                let (ls, _, _) = self.doc.line_byte_range(line).unwrap_or((0, 0, 0));
+                                let rs = ls + replace_start as u64;
+                                let rlen = (replace_end - replace_start) as u64;
+                                if let Ok(pos) = self.doc.edit(rs, rlen, "", self.now_ms, false) {
+                                    self.caret = pos;
+                                    self.anchor = pos;
+                                    self.after_document_mutated(rasterizer, host);
+                                }
+                                return;
+                            }
+                            MdSmartEnter::Continue(prefix) => {
+                                let ins = format!("\n{prefix}");
+                                if let Ok(pos) = self.doc.edit(start, 0, &ins, self.now_ms, false) {
+                                    self.caret = pos;
+                                    self.anchor = pos;
+                                    self.after_document_mutated(rasterizer, host);
+                                }
+                                return;
+                            }
+                        }
+                    }
+                }
                 let (end_line, end_col) = if removed > 0 {
                     self.doc.byte_to_line_col(start + removed)
                 } else {
@@ -9289,6 +9779,14 @@ impl EditorApp {
             }
             Key::Tab => {
                 self.preferred_x_px = None;
+                let table_key = if mods.shift {
+                    MdTableKey::PrevCell
+                } else {
+                    MdTableKey::NextCell
+                };
+                if self.try_markdown_table_key(table_key, rasterizer, host) {
+                    return;
+                }
                 let (la, lb) = self.selected_line_span();
                 if mods.shift || la != lb {
                     self.indent_or_outdent_lines(mods.shift, rasterizer, host);
@@ -9307,6 +9805,12 @@ impl EditorApp {
             }
             Key::Char(_) => {
                 if !mods.primary() && !mods.ctrl {
+                    // A `|` typed inside a rendered table cell is cell content, not a column break.
+                    let text = if text == Some("|") && self.caret_in_rendered_table_row() {
+                        Some("\\|")
+                    } else {
+                        text
+                    };
                     if let Some(s) = text {
                         if !s.is_empty()
                             && !s
@@ -9565,9 +10069,7 @@ impl EditorApp {
             self.extra_cursors.push((m.start, m.end));
             let all = self.all_cursors_sorted();
             self.set_cursors_from_list(all);
-            let metrics = self.doc_metrics(rasterizer);
-            self.viewport
-                .ensure_caret_visible(&mut self.doc, m.end, metrics, self.framebuffer.scale);
+            self.ensure_active_offset_visible(m.end, rasterizer);
             self.mark_dirty();
             host.request_redraw();
         }
@@ -9653,7 +10155,7 @@ impl EditorApp {
         mods: Modifiers,
         text: Option<&str>,
         metrics: editor_platform::FontMetrics,
-        scale: f32,
+        _scale: f32,
         rasterizer: &mut dyn GlyphRasterizer,
         host: &mut dyn PlatformHost,
     ) -> bool {
@@ -9709,8 +10211,7 @@ impl EditorApp {
                     next.push((na, nc, is_p));
                 }
                 self.set_cursors_from_list(next);
-                self.viewport
-                    .ensure_caret_visible(&mut self.doc, self.caret, metrics, scale);
+                self.ensure_active_caret_visible(rasterizer);
                 self.mark_dirty();
                 host.request_redraw();
                 true
@@ -9747,8 +10248,7 @@ impl EditorApp {
                     next.push((na, nc, is_p));
                 }
                 self.set_cursors_from_list(next);
-                self.viewport
-                    .ensure_caret_visible(&mut self.doc, self.caret, metrics, scale);
+                self.ensure_active_caret_visible(rasterizer);
                 self.mark_dirty();
                 host.request_redraw();
                 true
@@ -9991,11 +10491,20 @@ impl EditorApp {
         }
     }
 
+    /// Follow-up for an edit made at the caret: reveal the caret, then refresh derived state.
     fn after_document_mutated(
         &mut self,
         rasterizer: &mut dyn GlyphRasterizer,
         host: &mut dyn PlatformHost,
     ) {
+        self.ensure_active_caret_visible(rasterizer);
+        self.after_document_mutated_in_place(host);
+    }
+
+    /// Follow-up for an edit made away from the caret through a pointer control (task checkbox,
+    /// table `+ Row` / `+ Col`): refresh derived state without scrolling, so the view stays
+    /// exactly where the user clicked.
+    fn after_document_mutated_in_place(&mut self, host: &mut dyn PlatformHost) {
         self.sync_active_buffer_meta();
         if !self.doc.is_dirty()
             && self
@@ -10007,9 +10516,6 @@ impl EditorApp {
             self.gc_undo_now();
         }
         self.recompute_active_git_diff();
-        let metrics = self.doc_metrics(rasterizer);
-        self.viewport
-            .ensure_caret_visible(&mut self.doc, self.caret, metrics, self.framebuffer.scale);
         if self.find_bar.visible {
             self.refresh_search();
         }
@@ -10135,13 +10641,42 @@ impl EditorApp {
         (start + best_col as u64, target_x)
     }
 
-    fn move_vertical(&mut self, delta_lines: isize, metrics: editor_platform::FontMetrics) {
+    fn move_vertical(
+        &mut self,
+        delta_lines: isize,
+        metrics: editor_platform::FontMetrics,
+        rasterizer: &mut dyn GlyphRasterizer,
+    ) {
+        if self.is_markdown_live_active() && (delta_lines == -1 || delta_lines == 1) {
+            let scale = self.framebuffer.scale;
+            let rect = self.layout.viewport;
+            let theme = self.active_theme();
+            if let Some(SpecializedView::Markdown(ref mut md)) = self.specialized_view {
+                let next = md.move_vertical(
+                    &mut self.doc,
+                    &self.viewport,
+                    rect,
+                    scale,
+                    self.anchor,
+                    self.caret,
+                    &self.extra_cursors,
+                    delta_lines,
+                    &mut self.preferred_x_px,
+                    &theme,
+                    &mut self.atlas,
+                    rasterizer,
+                );
+                self.caret = next;
+                return;
+            }
+        }
         let (next_caret, target_x) =
             self.move_offset_vertical(self.caret, delta_lines, self.preferred_x_px, metrics);
         self.preferred_x_px = Some(target_x);
         self.caret = next_caret;
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn handle_mouse_down(
         &mut self,
         x_px: f32,
@@ -10149,6 +10684,7 @@ impl EditorApp {
         click_count: u8,
         mods: Modifiers,
         rasterizer: &mut dyn GlyphRasterizer,
+        clipboard: &mut dyn Clipboard,
         host: &mut dyn PlatformHost,
     ) {
         let scale = self.framebuffer.scale;
@@ -10278,6 +10814,9 @@ impl EditorApp {
                 }
                 TabStripHit::CloseTab(buf_id) => {
                     self.request_close_buffer(buf_id, host);
+                }
+                TabStripHit::ToggleViewMode => {
+                    self.toggle_view_mode(host);
                 }
                 TabStripHit::NewTab => {
                     self.new_tab(host);
@@ -10411,6 +10950,28 @@ impl EditorApp {
                         self.request_close_active_pane(host);
                         return;
                     }
+                    // Quiet per-pane File-Type View toggle pill (e.g. `Source` / `Preview`)!
+                    let toggle_lbl = if pr.id == self.active_id {
+                        self.active_view_toggle_label()
+                    } else {
+                        self.other_panes
+                            .iter()
+                            .find(|p| p.id == pr.id)
+                            .and_then(|p| p.view_toggle_label())
+                    };
+                    if let Some(lbl) = toggle_lbl {
+                        let toggle_rect = pane_header_view_toggle_rect(
+                            pr.header,
+                            lbl,
+                            scale,
+                            &mut self.atlas,
+                            rasterizer,
+                        );
+                        if toggle_rect.contains(xi, yi) {
+                            self.toggle_pane_view_mode(pr.id, host);
+                            return;
+                        }
+                    }
                     if click_count >= 2 {
                         self.focus_pane_id(pr.id, host);
                         self.toggle_zoom_pane(host);
@@ -10430,7 +10991,7 @@ impl EditorApp {
             }
         }
 
-        // 4. Document viewport (scrollbars, gutter whole-line select, then text hit-test).
+        // 4. Document viewport (Markdown Live Preview OR Source Viewport).
         if self.layout.viewport.contains(xi, yi) {
             self.sidebar.set_focused(false);
             self.find_bar.find_input.focused = false;
@@ -10438,60 +10999,148 @@ impl EditorApp {
             self.goto_line.close();
             self.doc.break_undo_coalescing();
 
-            let metrics = self.doc_metrics(rasterizer);
-            let sb_hit = self.viewport.hit_test_scrollbar(x_px, y_px);
-            match sb_hit {
-                ScrollbarHit::VerticalThumb | ScrollbarHit::HorizontalThumb => {
-                    self.viewport.begin_scrollbar_drag(sb_hit, x_px, y_px, metrics);
-                    self.mark_dirty();
-                    host.request_redraw();
-                    return;
+            let hit = if self.is_markdown_live_active() {
+                let theme = self.active_theme();
+                let vp_rect = self.layout.viewport;
+                if self.specialized_view.is_none() {
+                    self.specialized_view = Some(SpecializedView::new(FileViewKind::Markdown));
                 }
-                ScrollbarHit::VerticalTrack => {
-                    let page = self.viewport.layout.text.h as f32 * 0.85;
-                    let dir = if yi < self.viewport.layout.v_thumb.y {
-                        -page
-                    } else {
-                        page
-                    };
-                    self.viewport
-                        .scroll_by(0.0, dir, &mut self.doc, metrics, scale);
-                    self.mark_dirty();
-                    host.request_redraw();
+                let md_hit = if let Some(SpecializedView::Markdown(ref mut md)) =
+                    self.specialized_view
+                {
+                    md.hit_test_point(
+                        x_px,
+                        y_px,
+                        &mut self.doc,
+                        &self.viewport,
+                        vp_rect,
+                        scale,
+                        self.anchor,
+                        self.caret,
+                        &self.extra_cursors,
+                        true,
+                        &theme,
+                        &mut self.atlas,
+                        rasterizer,
+                    )
+                } else {
                     return;
-                }
-                ScrollbarHit::HorizontalTrack => {
-                    let page = self.viewport.layout.text.w as f32 * 0.85;
-                    let dir = if xi < self.viewport.layout.h_thumb.x {
-                        -page
-                    } else {
-                        page
-                    };
-                    self.viewport
-                        .scroll_by(dir, 0.0, &mut self.doc, metrics, scale);
-                    self.mark_dirty();
-                    host.request_redraw();
-                    return;
-                }
-                ScrollbarHit::None => {}
-            }
+                };
 
-            // Gutter click selects the whole logical line!
-            if self.viewport.layout.gutter.contains(xi, yi) {
-                self.extra_cursors.clear();
-                let line = self.viewport.hit_test_gutter(y_px, &mut self.doc, metrics, scale);
-                let (ls, _, l_full) = self.doc.line_byte_range(line).unwrap_or((0, 0, 0));
-                self.anchor = ls;
-                self.caret = l_full;
-                self.dragging_gutter_anchor_line = Some(line);
-                self.mark_dirty();
-                host.request_redraw();
-                return;
-            }
+                match md_hit.kind {
+                    MarkdownHitKind::Scrollbar(sb_hit) => {
+                        if let Some(SpecializedView::Markdown(ref mut md)) = self.specialized_view {
+                            match sb_hit {
+                                OverlayScrollbarHit::Thumb => {
+                                    md.begin_scrollbar_drag(y_px, &self.viewport);
+                                }
+                                OverlayScrollbarHit::TrackAbove
+                                | OverlayScrollbarHit::TrackBelow => {
+                                    md.page_scrollbar(sb_hit, &self.doc, &mut self.viewport);
+                                }
+                                OverlayScrollbarHit::None => {}
+                            }
+                        }
+                        self.mark_dirty();
+                        host.request_redraw();
+                        return;
+                    }
+                    MarkdownHitKind::Checkbox { line } => {
+                        self.toggle_markdown_checkbox(line, host);
+                        return;
+                    }
+                    MarkdownHitKind::CodeCopy { open_line } => {
+                        self.copy_markdown_code_block(open_line, clipboard, host);
+                        return;
+                    }
+                    MarkdownHitKind::CodeToggleWrap { .. } => {
+                        if let Some(SpecializedView::Markdown(ref mut md)) = self.specialized_view {
+                            md.toggle_code_wrap();
+                        }
+                        self.mark_dirty();
+                        host.request_redraw();
+                        return;
+                    }
+                    MarkdownHitKind::TableAddRow { start_line } => {
+                        self.markdown_table_insert(start_line, false, rasterizer, host);
+                        return;
+                    }
+                    MarkdownHitKind::TableAddCol { start_line } => {
+                        self.markdown_table_insert(start_line, true, rasterizer, host);
+                        return;
+                    }
+                    MarkdownHitKind::Link { .. } if mods.primary() => {
+                        if let Some(url) = md_hit.link_url {
+                            self.open_markdown_link(&url, host);
+                            return;
+                        }
+                        md_hit.doc_hit.unwrap_or(editor_render::DocHit {
+                            byte_offset: 0,
+                            line: 0,
+                            col_bytes: 0,
+                        })
+                    }
+                    _ => md_hit.doc_hit.unwrap_or(editor_render::DocHit {
+                        byte_offset: 0,
+                        line: 0,
+                        col_bytes: 0,
+                    }),
+                }
+            } else {
+                let metrics = self.doc_metrics(rasterizer);
+                let sb_hit = self.viewport.hit_test_scrollbar(x_px, y_px);
+                match sb_hit {
+                    ScrollbarHit::VerticalThumb | ScrollbarHit::HorizontalThumb => {
+                        self.viewport.begin_scrollbar_drag(sb_hit, x_px, y_px, metrics);
+                        self.mark_dirty();
+                        host.request_redraw();
+                        return;
+                    }
+                    ScrollbarHit::VerticalTrack => {
+                        let page = self.viewport.layout.text.h as f32 * 0.85;
+                        let dir = if yi < self.viewport.layout.v_thumb.y {
+                            -page
+                        } else {
+                            page
+                        };
+                        self.viewport
+                            .scroll_by(0.0, dir, &mut self.doc, metrics, scale);
+                        self.mark_dirty();
+                        host.request_redraw();
+                        return;
+                    }
+                    ScrollbarHit::HorizontalTrack => {
+                        let page = self.viewport.layout.text.w as f32 * 0.85;
+                        let dir = if xi < self.viewport.layout.h_thumb.x {
+                            -page
+                        } else {
+                            page
+                        };
+                        self.viewport
+                            .scroll_by(dir, 0.0, &mut self.doc, metrics, scale);
+                        self.mark_dirty();
+                        host.request_redraw();
+                        return;
+                    }
+                    ScrollbarHit::None => {}
+                }
 
-            let hit = self
-                .viewport
-                .hit_test_text(x_px, y_px, &mut self.doc, metrics, scale);
+                // Gutter click selects the whole logical line!
+                if self.viewport.layout.gutter.contains(xi, yi) {
+                    self.extra_cursors.clear();
+                    let line = self.viewport.hit_test_gutter(y_px, &mut self.doc, metrics, scale);
+                    let (ls, _, l_full) = self.doc.line_byte_range(line).unwrap_or((0, 0, 0));
+                    self.anchor = ls;
+                    self.caret = l_full;
+                    self.dragging_gutter_anchor_line = Some(line);
+                    self.mark_dirty();
+                    host.request_redraw();
+                    return;
+                }
+
+                self.viewport
+                    .hit_test_text(x_px, y_px, &mut self.doc, metrics, scale)
+            };
             self.preferred_x_px = None;
 
             // Alt/Option-click toggles an extra cursor at the clicked position!
@@ -10620,6 +11269,15 @@ impl EditorApp {
             host.request_redraw();
             return;
         }
+        if let Some(SpecializedView::Markdown(ref mut md)) = self.specialized_view {
+            if md.scrollbar.is_dragging() {
+                if md.drag_scrollbar(y_px, &self.doc, &mut self.viewport) {
+                    self.mark_dirty();
+                    host.request_redraw();
+                }
+                return;
+            }
+        }
         if self.viewport.v_bar_dragging || self.viewport.h_bar_dragging {
             let metrics = self.doc_metrics(rasterizer);
             if self
@@ -10632,10 +11290,41 @@ impl EditorApp {
             return;
         }
         if self.dragging_selection {
-            let metrics = self.doc_metrics(rasterizer);
-            let hit = self
-                .viewport
-                .hit_test_text(x_px, y_px, &mut self.doc, metrics, scale);
+            let hit = if self.is_markdown_live_active() {
+                let theme = self.active_theme();
+                let vp_rect = self.layout.viewport;
+                if let Some(SpecializedView::Markdown(ref mut md)) = self.specialized_view {
+                    md.hit_test_point(
+                        x_px,
+                        y_px,
+                        &mut self.doc,
+                        &self.viewport,
+                        vp_rect,
+                        scale,
+                        self.anchor,
+                        self.caret,
+                        &self.extra_cursors,
+                        true,
+                        &theme,
+                        &mut self.atlas,
+                        rasterizer,
+                    )
+                    .doc_hit
+                    .unwrap_or(editor_render::DocHit {
+                        byte_offset: self.caret,
+                        line: 0,
+                        col_bytes: 0,
+                    })
+                } else {
+                    let metrics = self.doc_metrics(rasterizer);
+                    self.viewport
+                        .hit_test_text(x_px, y_px, &mut self.doc, metrics, scale)
+                }
+            } else {
+                let metrics = self.doc_metrics(rasterizer);
+                self.viewport
+                    .hit_test_text(x_px, y_px, &mut self.doc, metrics, scale)
+            };
             match self.drag_click_count {
                 1 => self.caret = hit.byte_offset,
                 2 => {
@@ -10717,12 +11406,34 @@ impl EditorApp {
             TabStripHit::None
         };
 
-        // 3. Active viewport scrollbar hover
+        // 3. Active viewport scrollbar hover (Markdown Live Preview OR Source Viewport)
+        let mut md_sb_hovered = false;
+        let mut md_sb_dirty = false;
+        let mut md_control_hovered = false;
         let sb_scroll = if !overlay_open && sb_hit == SidebarHit::None && !in_tab_strip {
-            self.viewport.hit_test_scrollbar(x_px, y_px)
+            if self.is_markdown_live_active() {
+                if let Some(SpecializedView::Markdown(ref mut md)) = self.specialized_view {
+                    md_sb_dirty = md.scrollbar.set_hover(x_px, y_px);
+                    md_sb_hovered = md.scrollbar.is_hovered();
+                    // Checkboxes, code Copy / Wrap and table `+ Row` / `+ Col`.
+                    md_sb_dirty |= md.set_control_hover(x_px, y_px);
+                    md_control_hovered = md.hovered_control().is_some();
+                }
+                ScrollbarHit::None
+            } else {
+                self.viewport.hit_test_scrollbar(x_px, y_px)
+            }
         } else {
+            if let Some(SpecializedView::Markdown(ref mut md)) = self.specialized_view {
+                md_sb_dirty = md.scrollbar.clear_hover();
+                md_sb_dirty |= md.clear_control_hover();
+            }
             ScrollbarHit::None
         };
+        if md_sb_dirty {
+            self.mark_dirty_rect(self.layout.viewport);
+            needs_redraw = true;
+        }
         let prev_vh = self.viewport.v_bar_hovered;
         let prev_hh = self.viewport.h_bar_hovered;
         self.viewport.v_bar_hovered =
@@ -10805,13 +11516,21 @@ impl EditorApp {
                 .is_some_and(|pr| pr.header.contains(xi, yi))
         {
             CursorShape::Pointer
-        } else if sb_scroll != ScrollbarHit::None {
+        } else if sb_scroll != ScrollbarHit::None || md_sb_hovered {
             CursorShape::Arrow
-        } else if self.viewport.layout.text.contains(xi, yi)
-            || self
-                .other_panes
-                .iter()
-                .any(|p| p.viewport.layout.text.contains(xi, yi))
+        } else if md_control_hovered {
+            CursorShape::Pointer
+        } else if (self.is_markdown_live_active() && self.layout.viewport.contains(xi, yi))
+            || self.viewport.layout.text.contains(xi, yi)
+            || self.other_panes.iter().any(|p| {
+                p.viewport.layout.text.contains(xi, yi)
+                    || (p.is_markdown_live_active()
+                        && self
+                            .layout
+                            .grid
+                            .get(p.id)
+                            .is_some_and(|pr| pr.body.contains(xi, yi)))
+            })
         {
             CursorShape::IBeam
         } else {
@@ -10849,12 +11568,31 @@ impl EditorApp {
             host.request_redraw();
             return;
         }
+        let scale = self.framebuffer.scale;
         if !self.other_panes.is_empty() && !self.zoomed {
             if let Some(pr) = self.layout.grid.pane_at(xi, yi).copied() {
                 if pr.id != self.active_id {
+                    let theme = self.active_theme();
                     if let Some(sec) = self.other_panes.iter_mut().find(|p| p.id == pr.id) {
-                        sec.viewport
-                            .scroll_by(dx_px, dy_px, &mut sec.doc, metrics, self.framebuffer.scale);
+                        if sec.is_markdown_live_active() {
+                            if let Some(SpecializedView::Markdown(ref mut md)) =
+                                sec.specialized_view
+                            {
+                                md.scroll_by(
+                                    dy_px,
+                                    &mut sec.doc,
+                                    &mut sec.viewport,
+                                    pr.body,
+                                    scale,
+                                    &theme,
+                                    &mut self.atlas,
+                                    rasterizer,
+                                );
+                            }
+                        } else {
+                            sec.viewport
+                                .scroll_by(dx_px, dy_px, &mut sec.doc, metrics, scale);
+                        }
                         self.mark_dirty_rect(pr.body);
                         host.request_redraw();
                         return;
@@ -10862,8 +11600,33 @@ impl EditorApp {
                 }
             }
         }
-        self.viewport
-            .scroll_by(dx_px, dy_px, &mut self.doc, metrics, self.framebuffer.scale);
+        if self.is_markdown_live_active() {
+            let theme = self.active_theme();
+            let vp_rect = self.layout.viewport;
+            if let Some(SpecializedView::Markdown(ref mut md)) = self.specialized_view {
+                // Mostly-horizontal gestures pan an unwrapped code block under the pointer.
+                if dx_px.abs() > dy_px.abs()
+                    && md.scroll_horizontal_at(dx_px, x_px, y_px, &mut self.doc)
+                {
+                    self.mark_dirty_rect(self.layout.viewport);
+                    host.request_redraw();
+                    return;
+                }
+                md.scroll_by(
+                    dy_px,
+                    &mut self.doc,
+                    &mut self.viewport,
+                    vp_rect,
+                    scale,
+                    &theme,
+                    &mut self.atlas,
+                    rasterizer,
+                );
+            }
+        } else {
+            self.viewport
+                .scroll_by(dx_px, dy_px, &mut self.doc, metrics, scale);
+        }
         self.mark_dirty_rect(self.layout.viewport);
         host.request_redraw();
     }
@@ -10919,9 +11682,7 @@ impl EditorApp {
             self.find_bar.active_match = Some(idx);
             self.anchor = m.start;
             self.caret = m.end;
-            let metrics = self.doc_metrics(rasterizer);
-            self.viewport
-                .ensure_caret_visible(&mut self.doc, self.caret, metrics, self.framebuffer.scale);
+            self.ensure_active_caret_visible(rasterizer);
         }
     }
 
@@ -11297,9 +12058,7 @@ impl EditorApp {
                 self.anchor = off;
                 self.extra_cursors.clear();
                 self.preferred_x_px = None;
-                let m = self.doc_metrics(rasterizer);
-                self.viewport
-                    .ensure_caret_visible(&mut self.doc, self.caret, m, self.framebuffer.scale);
+                self.ensure_active_caret_visible(rasterizer);
                 self.mark_dirty();
                 host.request_redraw();
                 (IpcReply::Json(self.status_json()), false, false)
@@ -11315,9 +12074,7 @@ impl EditorApp {
                 self.anchor = a;
                 self.caret = b;
                 self.extra_cursors.clear();
-                let m = self.doc_metrics(rasterizer);
-                self.viewport
-                    .ensure_caret_visible(&mut self.doc, self.caret, m, self.framebuffer.scale);
+                self.ensure_active_caret_visible(rasterizer);
                 self.mark_dirty();
                 host.request_redraw();
                 (IpcReply::Json(self.status_json()), false, false)
@@ -11668,6 +12425,9 @@ impl EditorApp {
                     }
                     "toggle-vim" => {
                         self.handle_command(AppCommand::ToggleVimMode, rasterizer, clipboard, host);
+                    }
+                    "toggle-view-mode" => {
+                        self.handle_command(AppCommand::ToggleViewMode, rasterizer, clipboard, host);
                     }
                     "vim-on" => {
                         self.vim.set_enabled(true);
@@ -12303,12 +13063,35 @@ fn replace_all_in_str(
     (out, count)
 }
 
+fn pane_header_view_toggle_rect(
+    rect: PixelRect,
+    label: &str,
+    scale: f32,
+    atlas: &mut GlyphAtlas,
+    rasterizer: &mut dyn GlyphRasterizer,
+) -> PixelRect {
+    let close_w = (24.0 * scale).round() as i32;
+    let vfs = 10.5 * scale;
+    let vw = Painter::measure_text_ui(label, FontStyle::Ui, vfs, atlas, rasterizer).ceil() as i32;
+    let pad_x = (6.0 * scale).round() as i32;
+    let pill_w = vw + pad_x * 2;
+    let pill_h = (16.0 * scale).round() as i32;
+    PixelRect::new(
+        rect.right() - close_w - pill_w - (4.0 * scale).round() as i32,
+        rect.y + (rect.h - pill_h) / 2,
+        pill_w,
+        pill_h,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
 fn draw_pane_header(
     painter: &mut Painter,
     rect: PixelRect,
     file_name: &str,
     dirty: bool,
     active: bool,
+    view_toggle_label: Option<&str>,
     theme: &Theme,
     atlas: &mut GlyphAtlas,
     rasterizer: &mut dyn GlyphRasterizer,
@@ -12335,7 +13118,29 @@ fn draw_pane_header(
         file_name.to_string()
     };
     let close_w = (24.0 * scale).round() as i32;
-    let text_clip = PixelRect::new(rect.x, rect.y, (rect.w - close_w).max(0), rect.h);
+    let mut right_reserved = close_w;
+    if let Some(toggle_lbl) = view_toggle_label {
+        let pr = pane_header_view_toggle_rect(rect, toggle_lbl, scale, atlas, rasterizer);
+        if pr.x > rect.x + (48.0 * scale).round() as i32 {
+            right_reserved = rect.right() - pr.x + (6.0 * scale).round() as i32;
+            let vfs = 10.5 * scale;
+            let vm = atlas.metrics(rasterizer, FontStyle::Ui, vfs);
+            painter.fill_rounded_rect(pr, 3.5 * scale, theme.page);
+            painter.stroke_rounded_rect(pr, 3.5 * scale, hairline as f32, theme.border_subtle);
+            let vbase = pr.y as f32 + (pr.h as f32 + vm.ascent - vm.descent) * 0.5;
+            painter.draw_text_ui(
+                pr.x as f32 + (6.0 * scale).round(),
+                vbase,
+                toggle_lbl,
+                FontStyle::Ui,
+                vfs,
+                theme.text_muted,
+                atlas,
+                rasterizer,
+            );
+        }
+    }
+    let text_clip = PixelRect::new(rect.x, rect.y, (rect.w - right_reserved).max(0), rect.h);
     painter.push_clip(text_clip);
     painter.draw_text_ui(
         rect.x as f32 + (12.0 * scale),

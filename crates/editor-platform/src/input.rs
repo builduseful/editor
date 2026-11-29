@@ -156,6 +156,7 @@ pub enum AppCommand {
     ToggleSyntaxStyle,
     ShowShortcuts,
     ToggleVimMode,
+    ToggleViewMode,
     CheckForUpdates,
     Quit,
 }

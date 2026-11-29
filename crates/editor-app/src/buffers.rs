@@ -16,7 +16,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 
 use editor_core::Document;
-use editor_render::{PinEntry, TabDisplayItem};
+use editor_render::{PinEntry, TabDisplayItem, ViewMode};
 
 pub type BufferId = u32;
 
@@ -59,6 +59,8 @@ pub struct BufferMeta {
     /// `(undo_rev, is_draft, binding_rev)` of the last persisted `.undo` snapshot so no-op blurs
     /// and quits do zero `.undo` writes.
     pub last_persisted_undo_sig: (u64, bool, u64),
+    /// Explicitly chosen `ViewMode` for this buffer (`None` = use the file type's default).
+    pub view_mode: Option<ViewMode>,
 }
 
 pub struct WorkingSet {
@@ -88,6 +90,7 @@ impl WorkingSet {
                 draft_id: None,
                 last_backed_up_gen: 0,
                 last_persisted_undo_sig: (0, false, 0),
+                view_mode: None,
             },
         );
         Self {
@@ -114,6 +117,7 @@ impl WorkingSet {
                 draft_id: None,
                 last_backed_up_gen: 0,
                 last_persisted_undo_sig: (0, false, 0),
+                view_mode: None,
             },
         );
         id
@@ -175,6 +179,7 @@ impl WorkingSet {
                     draft_id: None,
                     last_backed_up_gen: 0,
                     last_persisted_undo_sig: (0, false, 0),
+                    view_mode: None,
                 },
             );
         }

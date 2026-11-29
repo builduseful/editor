@@ -531,7 +531,7 @@ impl EditorApp {
             VimMotion::Up => {
                 let m = self.doc_metrics(rasterizer);
                 let saved = self.caret;
-                self.move_vertical(-(count as isize), m);
+                self.move_vertical(-(count as isize), m, rasterizer);
                 let res = self.caret;
                 self.caret = saved;
                 res
@@ -539,7 +539,7 @@ impl EditorApp {
             VimMotion::Down => {
                 let m = self.doc_metrics(rasterizer);
                 let saved = self.caret;
-                self.move_vertical(count as isize, m);
+                self.move_vertical(count as isize, m, rasterizer);
                 let res = self.caret;
                 self.caret = saved;
                 res
@@ -671,7 +671,7 @@ impl EditorApp {
                     -half * count as isize
                 };
                 let saved = self.caret;
-                self.move_vertical(delta, m);
+                self.move_vertical(delta, m, rasterizer);
                 let res = self.caret;
                 self.caret = saved;
                 res

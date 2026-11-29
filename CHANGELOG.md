@@ -4,6 +4,23 @@ All notable user-facing changes to `editor` are documented here.
 The workspace version in `Cargo.toml` (`[workspace.package] version`) is the
 single source of truth for `editor`, `editor-gui`, `Editor.app`, and GitHub Releases.
 
+## [0.6.0] - 2026-11-29
+
+### Added
+- **Print-quality Markdown Live Preview (default for `.md` / `.markdown` / `.mdx`):** renders Markdown directly over `Document` in a centered `740pt` reading column with proportional UI typography (`Ui`, `UiBold`, `UiItalic`, `UiBoldItalic`), H1–H6 hierarchy, bold/italic/strikethrough/inline-code pills, hidden-URL links (`⌘+Click` opens local `.md` files in `editor` and `http(s)://` URLs in your default browser), nested lists with hanging wrap indent, clickable undoable task checkboxes (`[ ]` ↔ `[x]`), continuous blockquote bars and callout cards (`> [!NOTE|TIP|IMPORTANT|WARNING|CAUTION]`), horizontal rules, syntax-highlighted fenced code cards with collapsed fences, formatted GFM grid tables, compact YAML frontmatter strips, hanging zero-jump active block markers, per-span inline reveal, fenced-code-aware smart `Enter`, and `VerticalOverlayScrollbar`.
+- **Delightful table editing in Live Preview:** tables stay a printed grid while you edit cell-by-cell; `Tab` / `Shift+Tab` move between cells (appending a row after the last cell), `Enter` moves down a row (appending at the end, and ending the table from an empty last row), quiet `+ Row` / `+ Col` actions insert next to the caret's cell as one undo step, a typed `|` becomes an escaped `\|`, and the `| --- |` row reveals in place only when the caret reaches it.
+- **Code block actions:** every fenced code block has quiet `Copy` (copies the body without fences, confirming with `Copied`) and `Wrap` / `Unwrap` actions; unwrapped blocks scroll horizontally with the trackpad and follow the caret.
+- **Pluggable File-Type View seam (`FileViewKind` + per-pane `ViewMode`):** adds a quiet `Source` / `Preview` toggle pill in the Working-Set Tab Strip (single pane) or each matching pane's header (split panes, enabling side-by-side Live Preview + Source on the same file), `⌥⌘E` shortcut, Command Palette action, status-bar mode badge (`Markdown · Live` / `Source`), and per-buffer toggle memory with zero memory overhead on non-matching code files.
+
+### Fixed
+- **Crash when switching between pinned Markdown files:** every `Document` now draws its `generation()` from one process-wide counter (plus a stable `id()`), so no layout cache can mistake one buffer's text for another's; Live Preview also drops per-document view state whenever its pane shows a different document.
+- **Clicking a task checkbox only toggles it:** no caret move, no scroll back to the caret.
+- **Zero-jump caret movement:** blank lines, code fences and horizontal rules keep the same height whether or not the caret is on them.
+
+### Changed
+- Fenced code blocks lay out on the Source view's code grid (shared `code_line`: same lexers, colours, tab width and wide-glyph cells); the palette preview uses the same primitive.
+- Backslash escapes (`\*`, `\|`) render as their literal character, revealing the `\` only under the caret.
+
 ## [0.5.2] - 2026-11-29
 
 ### Changed

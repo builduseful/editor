@@ -49,6 +49,20 @@ static CTFontRef resolve_ct_font(uint32_t style, float size_px) CF_RETURNS_RETAI
         case 4: // UiBold
             ns_font = [NSFont systemFontOfSize:sz weight:NSFontWeightSemibold];
             break;
+        case 5: // UiItalic
+            {
+                NSFont* base = [NSFont systemFontOfSize:sz weight:NSFontWeightRegular];
+                ns_font = [[NSFontManager sharedFontManager] convertFont:base toHaveTrait:NSItalicFontMask];
+                if (!ns_font) ns_font = base;
+            }
+            break;
+        case 6: // UiBoldItalic
+            {
+                NSFont* base = [NSFont systemFontOfSize:sz weight:NSFontWeightSemibold];
+                ns_font = [[NSFontManager sharedFontManager] convertFont:base toHaveTrait:NSItalicFontMask];
+                if (!ns_font) ns_font = base;
+            }
+            break;
         case 3: // Ui
         default:
             ns_font = [NSFont systemFontOfSize:sz weight:NSFontWeightRegular];
@@ -359,6 +373,22 @@ int mac_reveal_in_finder(const char* path) {
         if (!url) return 0;
         [[NSWorkspace sharedWorkspace] activateFileViewerSelectingURLs:@[url]];
         return 1;
+    }
+}
+
+// Open a validated http(s):// URL in the user's default browser. Returns 1 on success, 0 on error.
+int mac_open_url(const char* url_cstr) {
+    if (!url_cstr || !*url_cstr) return 0;
+    @autoreleasepool {
+        NSString* s = [NSString stringWithUTF8String:url_cstr];
+        if (!s) return 0;
+        NSURL* url = [NSURL URLWithString:s];
+        if (!url) return 0;
+        NSString* scheme = [[url scheme] lowercaseString];
+        if (![scheme isEqualToString:@"https"] && ![scheme isEqualToString:@"http"]) {
+            return 0;
+        }
+        return [[NSWorkspace sharedWorkspace] openURL:url] ? 1 : 0;
     }
 }
 

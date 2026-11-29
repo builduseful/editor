@@ -22,6 +22,7 @@
 | R7 | **Future-Ready IME & Accessibility Seams.** | `ImeComposition` (preedit + caret rect) and `A11yNode` snapshot live in the core render/app contracts without bloating v1. |
 | R8 | **Build Useful Design System Tokens Only.** | Exact Light & Dark tokens in `editor-render::theme`; one ink, neutral grey ladder, 2px spacing rhythm, hairlines, colour strictly for state (danger/success/info). |
 | R9 | **Single-Source Versioning & Self-Contained Distribution.** | `[workspace.package] version` in `Cargo.toml` feeds every binary and `Info.plist`. On macOS, `Editor.app` bundles both `editor-gui` and `editor` inside `Contents/MacOS/` so GUI and CLI stay atomically version-locked with a single symlink in `PATH`. |
+| R10 | **Single `Document`, Pluggable File-Type Views (Zero WebView).** | Every file remains backed by one `editor-core::Document` (Undo/Redo, Hot Exit, Git diff, CLI/IPC). File-type-specific views sit behind a thin `FileViewKind` + per-pane `ViewMode` (`Source` \| `Specialized`) seam and render natively through `editor-render` using Build Useful tokens—zero embedded WebView or scripting VM. |
 
 ---
 
@@ -98,5 +99,33 @@ scripts/
 
 ## 4. Next Planned Milestones
 
-- [ ] **Cross-Platform Adapters & Native Seams**: Linux (`editor-linux`) and Windows (`editor-windows`) adapters behind `editor-platform`, plus native `NSTextInputClient` (IME) and `NSAccessibility` wired to the existing `ImeComposition` / `A11yNode` seams.
+### Chunk 8 — File-Type View Seam & Print-Quality Markdown Live Preview
+- [x] **Phase 1 — View Mode Seam & Proportional Italic Fonts (`editor-platform`, `editor-render`, `editor-app`, `editor-macos`)**:
+  - Add `FontStyle::UiItalic` and `FontStyle::UiBoldItalic` to `editor-platform::raster` and `mac_adapter.m`, plus scheme-allowlisted (`http://`/`https://` only) `PlatformHost::open_url`.
+  - Add `crates/editor-render/src/view.rs` defining `FileViewKind` (`Markdown` now; extensible for future views), per-pane `ViewMode` (`Source` \| `Specialized`), `FileViewAction`, and lazy `Option<SpecializedView>` (`None` / zero layout memory for non-matching files and parked tabs).
+  - Default `.md`, `.markdown`, and `.mdx` files to `ViewMode::Specialized` (Live Preview); remember explicit per-tab toggles in `BufferMeta`, and auto-activate when saving an `Untitled` buffer as `.md`.
+  - Add a quiet Build Useful toggle pill (`Source` / `Preview`) in `TabStrip` (single pane) or each matching pane's `24pt` header (split panes, allowing Live Preview and Source side-by-side on the same live-synced file), plus `⌥⌘E` and Command Palette command.
+- [x] **Phase 2 — Pure Markdown Parser & Smart Editing (`editor-core::markdown`)**:
+  - Expose `SyntaxCache::line_start_state(line)` for O(1) fenced-code state parity with `MarkdownPlugin`.
+  - Pure, zero-dependency block classifier (headings `H1`–`H6`, paragraphs, nested bullet/ordered/task lists, multi-line blockquotes, callouts `> [!NOTE|TIP|IMPORTANT|WARNING|CAUTION]`, horizontal rules, fenced code blocks, bounded `<= 64`-line GFM table detection with column alignments, and line-0 YAML frontmatter).
+  - CommonMark-safe inline span parser (`***`, `**`/`__`, `*`/`_` with intraword `_` guard so `foo_bar_baz` stays plain, `~~`, `` ` `` / `` `` ``, `[label](url)`, backslash escapes).
+  - Pure helpers for single-byte undoable checkbox toggle (`[ ]` ↔ `[x]`) and fenced-code-aware smart `Enter` (continues lists/tasks/blockquotes outside code fences, clears empty prefix cleanly, preserves code auto-indent inside fenced code blocks).
+- [x] **Phase 3 — Print-Quality Live Preview Renderer (`editor-render::markdown_live`)**:
+  - Centered readable column (`~740pt` max width, Build Useful Light & Dark tokens, proportional UI typography for prose/headings, mono for inline code pills and syntax-highlighted fenced code cards, zero line-number gutter).
+  - Print-identical presentation when not editing: formatted grid tables (header tint, hairlines, column alignment, inline formatting), collapsed code-fence padding with quiet language label, compact YAML frontmatter strip, callout cards using semantic state tokens, continuous blockquote bars, hanging wrap indent on nested lists/checkboxes, hidden link URLs, and clean horizontal rules.
+  - Calm, zero-jump editing: hanging active block markers (`## `, `> `) in the left margin so clicking/double-clicking never shifts headings horizontally; bullets/numbers/clickable checkboxes stay rendered unless the caret enters the prefix bytes; inline delimiters reveal only on the individual touched span; YAML frontmatter reveals raw text while the cursor is inside; tables stay printed while editing cell-by-cell (`Tab`/`Shift+Tab`/`Enter` navigation, `+ Row`/`+ Col`, escaped `|`), revealing only the `| --- |` row in place when the caret reaches it; explicit `\n` stays a visual line break.
+  - Single-source-of-truth `LaidOutLine` backing paint, bidirectional `offset ↔ (x, y)` hit-testing, caret & Vim proportional block caret, multi-cursor/selections, search match highlights, and visual `↑`/`↓` movement; O(1) incremental line layout cache keyed by `(doc_gen, width, font_q, active_sig)`.
+  - Shares `Viewport`'s `scroll_top_line`, `scroll_sub_y_px`, `font_size_pt`, and `last_caret_rect` (keeping `Live Preview ↔ Source` anchored on the exact same line and preserving partial caret-blink redraws), with `VerticalOverlayScrollbar`, exact cumulative height prefix table (`<= 4,096` lines) + large-file fallback, and explicit zero-height scroll stepping over collapsed separator/frontmatter lines.
+- [x] **Phase 4 — `EditorApp` Integration & Verification**:
+  - Route through a clean 8-method view dispatch in `EditorApp` (`draw`, `ensure_caret_visible`, `hit_test`, `move_vertical`, `mouse_down`, `mouse_move`, `mouse_up`, `scroll_by`), plus `⌘+Click` on local `.md` links (opens in `editor`) and `http(s)://` links (opens in default browser).
+  - Unit & integration tests (parser, tables, frontmatter, callouts, intraword `_`, smart `Enter`, checkbox toggles, bidirectional hit-testing, split-pane live sync), Light & Dark Retina snapshots, and `--gui-smoke-test`.
+
+### Future Milestones
+- [ ] **Additional Built-In File-Type Views** (plugging into `FileViewKind` + `ViewMode` + `SpecializedView`):
+  - **API Collection & OpenAPI View**: default structured request-runner view for OpenCollection files (`https://spec.opencollection.com/`), plus optional OpenAPI spec detection offering a conversion prompt into an OpenCollection view (with `Source` always one toggle away).
+  - **SQL Query Runner View**: default lightweight query-runner view for `.sql` files (query execution, results table, connection selector) backed by the same `Document`.
+- [ ] **Rust-Only View Extensions (Zero WebView, Zero `.dylib` Risk)**:
+  - Out-of-process compiled Rust binary extensions plugged into the same `FileView` seam via a lazy `ExternalViewHost` adapter (spawned only while a matching file is open, terminated on close for 0% idle CPU, crash-isolated, and OS-sandboxable with declared capabilities).
+  - Extensions speak a compact local pipe protocol emitting a declarative **Build Useful UI tree** (`Split`, `Stack`, `Row`, `Heading`, `Text`, `CodeView`, `Input`, `Button`, `Table`, `Badge`, `Divider`) + `Document` edits, rasterized natively by `editor-render` in both Light & Dark themes with no Rust ABI fragility or embedded runtime bloat.
+- [ ] **Cross-Platform Adapters & Native Seams**: Linux (`editor-linux`; consider static `musl` for the CLI and an older LTS `glibc` baseline like `ubuntu-22.04` or `debian:bookworm-slim` for GUI release portability) and Windows (`editor-windows`) adapters behind `editor-platform`, plus native `NSTextInputClient` (IME) and `NSAccessibility` wired to the existing `ImeComposition` / `A11yNode` seams.
 - [ ] **Distribution Polish (Optional)**: Apple Developer ID signing & notarization in `.github/workflows/release.yml` and Homebrew cask.

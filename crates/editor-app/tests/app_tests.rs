@@ -7490,3 +7490,404 @@ fn trim_idle_caches_reclaims_caches_without_losing_edits_scroll_or_open_palette(
     app.render(&mut raster);
     assert_eq!(app.viewport.scroll_top_line, 250);
 }
+
+#[test]
+fn markdown_live_preview_defaults_toggle_split_checkbox_smart_enter_and_scrolling() {
+    use editor_app::OpenMode;
+    use editor_platform::{AppCommand, InputEvent, Key, Modifiers, MouseButton};
+    use editor_render::ViewMode;
+    use std::path::Path;
+
+    let mut md = String::from(
+        "---\ntitle: Design Notes\nstatus: Active\n---\n\n\
+         # Project Overview\n\n\
+         A paragraph with **bold**, *italic*, ***both***, ~~old~~, `inline()`, foo_bar_baz, and [Guide](guide.md).\n\n\
+         > [!NOTE]\n\
+         > Print-quality live preview backed directly by Document.\n\n\
+         - [ ] Ship Markdown Live Preview\n\
+         - [x] Verify both themes\n\
+         - Plain bullet item\n\n\
+         | Column | Status | Count |\n\
+         | :--- | :---: | ---: |\n\
+         | Parser | **Done** | 4 |\n\
+         | Renderer | `Live` | 1 |\n\n\
+         ---\n\n\
+         ```rust\n\
+         fn hello() {\n\
+             let x = 42;\n\
+         }\n\
+         ```\n",
+    );
+    for i in 1..=60 {
+        md.push_str(&format!("\nExtra paragraph {i} to verify smooth vertical scrolling.\n"));
+    }
+
+    let fs = Arc::new(MemoryFileSystem::new());
+    fs.add_file("/ws/notes.md", md.into_bytes());
+    fs.add_file("/ws/guide.md", b"# Guide\n\nLinked target.\n".to_vec());
+    fs.add_file("/ws/code.rs", b"fn main() {}\n".to_vec());
+
+    let mut app = EditorApp::new(fs.clone(), 1200, 800, 1.0);
+    let mut raster = BuiltinBitmapRasterizer;
+    let mut clip = MemoryClipboard::new();
+    let mut host = HeadlessHost::new();
+    app.open_folder(Path::new("/ws"), &mut host);
+
+    // 1. `.rs` opens in Source with no toggle pill (`specialized_view` stays `None`).
+    let rs_id = app
+        .open_file_with_mode(Path::new("/ws/code.rs"), OpenMode::Keep, &mut host)
+        .unwrap();
+    assert_eq!(app.view_mode, ViewMode::Source);
+    assert!(app.specialized_view.is_none());
+    assert_eq!(app.active_view_toggle_label(), None);
+
+    // 2. `.md` opens in Live Preview (`ViewMode::Specialized`) by default!
+    let md_id = app
+        .open_file_with_mode(Path::new("/ws/notes.md"), OpenMode::Keep, &mut host)
+        .unwrap();
+    assert_eq!(app.view_mode, ViewMode::Specialized);
+    assert!(app.is_markdown_live_active());
+    assert_eq!(app.active_view_toggle_label(), Some("Source"));
+    app.render(&mut raster);
+
+    // TabStrip toggle pill is rendered and clicking it toggles to Source!
+    let pill = app.tab_strip.view_mode_btn_rect();
+    assert!(!pill.is_empty(), "TabStrip should display Source/Preview pill for .md");
+    app.handle_event(
+        InputEvent::MouseDown {
+            x_px: (pill.x + pill.w / 2) as f32,
+            y_px: (pill.y + pill.h / 2) as f32,
+            button: MouseButton::Left,
+            click_count: 1,
+            mods: Modifiers::NONE,
+        },
+        &mut raster,
+        &mut clip,
+        &mut host,
+    );
+    assert_eq!(app.view_mode, ViewMode::Source);
+    assert!(app.specialized_view.is_none());
+    assert_eq!(app.active_view_toggle_label(), Some("Preview"));
+
+    // Switching to another tab and back remembers the explicit `Source` toggle for `notes.md`.
+    app.activate_buffer(rs_id, &mut host);
+    app.activate_buffer(md_id, &mut host);
+    assert_eq!(app.view_mode, ViewMode::Source);
+
+    // Toggle back to Live Preview via `AppCommand::ToggleViewMode` (`⌥⌘E`).
+    app.handle_event(
+        InputEvent::Command(AppCommand::ToggleViewMode),
+        &mut raster,
+        &mut clip,
+        &mut host,
+    );
+    assert_eq!(app.view_mode, ViewMode::Specialized);
+    assert!(app.is_markdown_live_active());
+    app.render(&mut raster);
+
+    // 3. Scrolling in Live Preview moves smoothly past zero-height collapsed lines and updates scrollbar!
+    let vp = app.layout.viewport;
+    app.handle_event(
+        InputEvent::Scroll {
+            dx_px: 0.0,
+            dy_px: 400.0,
+            x_px: (vp.x + vp.w / 2) as f32,
+            y_px: (vp.y + vp.h / 2) as f32,
+            mods: Modifiers::NONE,
+        },
+        &mut raster,
+        &mut clip,
+        &mut host,
+    );
+    app.render(&mut raster);
+    assert!(
+        app.viewport.scroll_top_line > 0,
+        "scrolling Markdown Live Preview must advance scroll_top_line cleanly"
+    );
+    let saved_scroll_line = app.viewport.scroll_top_line;
+    // Toggling Source <-> Live Preview stays anchored on the exact same line!
+    app.toggle_view_mode(&mut host);
+    assert_eq!(app.viewport.scroll_top_line, saved_scroll_line);
+    app.toggle_view_mode(&mut host);
+    assert_eq!(app.viewport.scroll_top_line, saved_scroll_line);
+
+    // Scroll back to top to test checkbox click & smart Enter.
+    app.viewport.scroll_top_line = 0;
+    app.viewport.scroll_sub_y_px = 0.0;
+    app.caret = 0;
+    app.anchor = 0;
+    app.mark_dirty();
+    app.render(&mut raster);
+
+    // 4. Smart Markdown `Enter` on task list continues `- [ ] `, empty item clears prefix,
+    // and fenced Rust code preserves normal code auto-indent!
+    let task_line = (0..app.doc.editable_line_count())
+        .find(|&l| app.doc.line_content(l).unwrap_or_default().starts_with("- [ ] Ship"))
+        .expect("task line");
+    let (_, task_end, _) = app.doc.line_byte_range(task_line).unwrap();
+    app.caret = task_end;
+    app.anchor = task_end;
+    app.handle_event(
+        InputEvent::KeyDown {
+            key: Key::Enter,
+            mods: Modifiers::NONE,
+            text: None,
+        },
+        &mut raster,
+        &mut clip,
+        &mut host,
+    );
+    assert_eq!(
+        app.doc.line_content(task_line + 1).as_deref(),
+        Some("- [ ] "),
+        "pressing Enter on a task item must continue `- [ ] `"
+    );
+    // Pressing Enter again on empty `- [ ] ` clears the prefix cleanly!
+    app.handle_event(
+        InputEvent::KeyDown {
+            key: Key::Enter,
+            mods: Modifiers::NONE,
+            text: None,
+        },
+        &mut raster,
+        &mut clip,
+        &mut host,
+    );
+    assert_eq!(
+        app.doc.line_content(task_line + 1).as_deref(),
+        Some(""),
+        "pressing Enter on an empty task prefix must clear it cleanly"
+    );
+
+    // 5. Split pane independence: open `notes.md` in two panes, toggle one to Source while the
+    // other remains in Live Preview, and verify both render cleanly with zero crash!
+    app.split_pane_with(Some(Path::new("/ws/notes.md")), &mut host);
+    assert_eq!(app.pane_count(), 2);
+    app.toggle_view_mode(&mut host);
+    assert_eq!(app.view_mode, ViewMode::Source);
+    assert_eq!(
+        app.other_panes[0].view_mode,
+        ViewMode::Specialized,
+        "toggling one split pane must leave the sibling pane's view mode independent"
+    );
+    app.render(&mut raster);
+}
+
+/// Regression: flicking between pinned Markdown files must never reuse the previous file's
+/// Live Preview layout (both freshly opened documents used to share `generation() == 1`, so the
+/// pane's `MarkdownLiveView` painted stale byte ranges against the new text and panicked).
+#[test]
+fn markdown_live_preview_survives_switching_between_pinned_markdown_files() {
+    use editor_app::OpenMode;
+    use std::path::Path;
+
+    let long_links = "A [very long link label](https://example.com/a/very/long/url/path) and \
+                      **bold text** with `code` spans and more prose to wrap across rows.\n"
+        .repeat(6);
+    let a = format!(
+        "# Alpha\n\n{long_links}\n| Name | Value | Notes |\n| --- | :---: | ---: |\n| one | 1 | first row of the table |\n\n- [ ] task with a [link](a.md)\n"
+    );
+    let b = "# B\n\nx\n\n- y\n".to_string();
+
+    let fs = Arc::new(MemoryFileSystem::new());
+    fs.add_file("/ws/a.md", a.into_bytes());
+    fs.add_file("/ws/b.md", b.into_bytes());
+    let mut app = EditorApp::new(fs.clone(), 1200, 800, 2.0);
+    let mut raster = BuiltinBitmapRasterizer;
+    let mut clip = MemoryClipboard::new();
+    let mut host = HeadlessHost::new();
+
+    let a_id = app
+        .open_file_with_mode(Path::new("/ws/a.md"), OpenMode::Keep, &mut host)
+        .unwrap();
+    app.toggle_pin_buffer(a_id, &mut host);
+    let b_id = app
+        .open_file_with_mode(Path::new("/ws/b.md"), OpenMode::Keep, &mut host)
+        .unwrap();
+    app.toggle_pin_buffer(b_id, &mut host);
+    assert!(app.is_markdown_live_active());
+
+    for _ in 0..3 {
+        for slot in [1u8, 2u8] {
+            app.handle_event(
+                InputEvent::Command(AppCommand::JumpPin(slot)),
+                &mut raster,
+                &mut clip,
+                &mut host,
+            );
+            assert!(app.is_markdown_live_active());
+            app.render(&mut raster);
+            // Hover + click across the canvas exercises hit-testing against cached layouts too.
+            let vp = app.layout.viewport;
+            for i in 1..8 {
+                let x = (vp.x + vp.w * i / 8) as f32;
+                let y = (vp.y + vp.h * i / 8) as f32;
+                app.handle_event(
+                    InputEvent::MouseMove { x_px: x, y_px: y, mods: Modifiers::NONE },
+                    &mut raster,
+                    &mut clip,
+                    &mut host,
+                );
+                app.handle_event(
+                    InputEvent::MouseDown {
+                        x_px: x,
+                        y_px: y,
+                        button: MouseButton::Left,
+                        click_count: 1,
+                        mods: Modifiers::NONE,
+                    },
+                    &mut raster,
+                    &mut clip,
+                    &mut host,
+                );
+                app.handle_event(
+                    InputEvent::MouseUp { x_px: x, y_px: y, button: MouseButton::Left, mods: Modifiers::NONE },
+                    &mut raster,
+                    &mut clip,
+                    &mut host,
+                );
+                app.render(&mut raster);
+            }
+        }
+    }
+}
+
+/// Live Preview interactions: a checkbox click only flips the box (no caret move, no scroll);
+/// code blocks copy their body and toggle wrapping; tables navigate with Tab / Shift+Tab / Enter,
+/// grow from `+ Row` / `+ Col`, and treat a typed `|` as cell text.
+#[test]
+fn markdown_live_preview_checkbox_code_actions_and_table_editing() {
+    use editor_app::OpenMode;
+    use editor_render::{MarkdownHitKind, SpecializedView};
+    use std::path::Path;
+
+    let mut md = String::from("# Top\n\n");
+    for i in 0..80 {
+        md.push_str(&format!("Filler paragraph {i}.\n\n"));
+    }
+    let task_line = md.lines().count();
+    md.push_str("- [ ] Task far below the caret\n\n```rust\nfn main() {\n\tprintln!(\"hi\");\n}\n```\n\n| A | B |\n| --- | --- |\n| one | two |\n");
+
+    let fs = Arc::new(MemoryFileSystem::new());
+    fs.add_file("/ws/live.md", md.into_bytes());
+    let mut app = EditorApp::new(fs.clone(), 1200, 800, 1.0);
+    let mut raster = BuiltinBitmapRasterizer;
+    let mut clip = MemoryClipboard::new();
+    let mut host = HeadlessHost::new();
+    app.open_file_with_mode(Path::new("/ws/live.md"), OpenMode::Keep, &mut host)
+        .unwrap();
+    assert!(app.is_markdown_live_active());
+
+    let control = |app: &EditorApp, kind: MarkdownHitKind| -> (f32, f32) {
+        let Some(SpecializedView::Markdown(ref md)) = app.specialized_view else {
+            panic!("live preview expected");
+        };
+        let r = md.interactive_control_rect(kind).unwrap_or_else(|| panic!("{kind:?} not painted"));
+        ((r.x + r.w / 2) as f32, (r.y + r.h / 2) as f32)
+    };
+    let click = |app: &mut EditorApp, raster: &mut BuiltinBitmapRasterizer, clip: &mut MemoryClipboard, host: &mut HeadlessHost, (x, y): (f32, f32)| {
+        app.handle_event(
+            InputEvent::MouseDown { x_px: x, y_px: y, button: MouseButton::Left, click_count: 1, mods: Modifiers::NONE },
+            raster, clip, host,
+        );
+        app.handle_event(
+            InputEvent::MouseUp { x_px: x, y_px: y, button: MouseButton::Left, mods: Modifiers::NONE },
+            raster, clip, host,
+        );
+        app.render(raster);
+    };
+    let key = |app: &mut EditorApp, raster: &mut BuiltinBitmapRasterizer, clip: &mut MemoryClipboard, host: &mut HeadlessHost, key: Key, mods: Modifiers, text: Option<&str>| {
+        app.handle_event(
+            InputEvent::KeyDown { key, mods, text: text.map(str::to_string) },
+            raster, clip, host,
+        );
+        app.render(raster);
+    };
+
+    // 1. Scroll the task into view while the caret stays at the top, then click its box.
+    app.render(&mut raster);
+    let painted = |app: &EditorApp, kind: MarkdownHitKind| {
+        matches!(app.specialized_view, Some(SpecializedView::Markdown(ref md))
+            if md.interactive_control_rect(kind).is_some())
+    };
+    let reveal = |app: &mut EditorApp, raster: &mut BuiltinBitmapRasterizer, clip: &mut MemoryClipboard, host: &mut HeadlessHost, kind: MarkdownHitKind| {
+        for _ in 0..200 {
+            app.render(raster);
+            if painted(app, kind) {
+                return;
+            }
+            let vp = app.layout.viewport;
+            app.handle_event(
+                InputEvent::Scroll { dx_px: 0.0, dy_px: 60.0, x_px: (vp.x + vp.w / 2) as f32, y_px: (vp.y + vp.h / 2) as f32, mods: Modifiers::NONE },
+                raster, clip, host,
+            );
+        }
+        panic!("{kind:?} never scrolled into view");
+    };
+    reveal(&mut app, &mut raster, &mut clip, &mut host, MarkdownHitKind::Checkbox { line: task_line });
+    let (top, sub) = (app.viewport.scroll_top_line, app.viewport.scroll_sub_y_px);
+    let pt = control(&app, MarkdownHitKind::Checkbox { line: task_line });
+    click(&mut app, &mut raster, &mut clip, &mut host, pt);
+    assert_eq!(app.doc.line_content(task_line).as_deref(), Some("- [x] Task far below the caret"));
+    assert_eq!(app.caret, 0, "checkbox click must not move the caret");
+    assert_eq!((app.viewport.scroll_top_line, app.viewport.scroll_sub_y_px), (top, sub), "checkbox click must not scroll");
+    let pt = control(&app, MarkdownHitKind::Checkbox { line: task_line });
+    click(&mut app, &mut raster, &mut clip, &mut host, pt);
+    assert_eq!(app.doc.line_content(task_line).as_deref(), Some("- [ ] Task far below the caret"));
+    assert_eq!((app.viewport.scroll_top_line, app.viewport.scroll_sub_y_px), (top, sub));
+
+    // 2. Code block: Copy puts the body (no fences) on the clipboard; Wrap toggles the view preference.
+    let open_line = task_line + 2;
+    reveal(&mut app, &mut raster, &mut clip, &mut host, MarkdownHitKind::CodeCopy { open_line });
+    let pt = control(&app, MarkdownHitKind::CodeCopy { open_line });
+    click(&mut app, &mut raster, &mut clip, &mut host, pt);
+    assert_eq!(clip.get_text().as_deref(), Some("fn main() {\n\tprintln!(\"hi\");\n}"));
+    assert_eq!(app.caret, 0, "Copy must not move the caret");
+    let pt = control(&app, MarkdownHitKind::CodeToggleWrap { open_line });
+    click(&mut app, &mut raster, &mut clip, &mut host, pt);
+    let Some(SpecializedView::Markdown(ref md_view)) = app.specialized_view else { unreachable!() };
+    assert!(!md_view.code_wrap());
+
+    // 3. Tables: click into `A`, Tab -> `B`, Tab -> `one`, Shift+Tab -> `B`, Enter -> `two`.
+    let header = open_line + 6;
+    let line_off = |app: &mut EditorApp, l: usize, c: usize| app.doc.line_byte_range(l).unwrap().0 + c as u64;
+    app.caret = line_off(&mut app, header, 2);
+    app.anchor = app.caret;
+    app.render(&mut raster);
+    key(&mut app, &mut raster, &mut clip, &mut host, Key::Tab, Modifiers::NONE, None);
+    let want = line_off(&mut app, header, 7);
+    assert_eq!(app.caret, want);
+    key(&mut app, &mut raster, &mut clip, &mut host, Key::Tab, Modifiers::NONE, None);
+    let want = line_off(&mut app, header + 2, 5);
+    assert_eq!(app.caret, want, "Tab skips the separator row");
+    key(&mut app, &mut raster, &mut clip, &mut host, Key::Tab, Modifiers { shift: true, ..Modifiers::NONE }, None);
+    let want = line_off(&mut app, header, 7);
+    assert_eq!(app.caret, want);
+    key(&mut app, &mut raster, &mut clip, &mut host, Key::Enter, Modifiers::NONE, None);
+    let want = line_off(&mut app, header + 2, 11);
+    assert_eq!(app.caret, want);
+
+    // Typing `|` inside a cell inserts an escaped pipe, so the column structure survives.
+    key(&mut app, &mut raster, &mut clip, &mut host, Key::Char('|'), Modifiers::NONE, Some("|"));
+    assert_eq!(app.doc.line_content(header + 2).as_deref(), Some("| one | two\\| |"));
+
+    // Enter on the last row appends a row; Enter on that empty row ends the table.
+    key(&mut app, &mut raster, &mut clip, &mut host, Key::Enter, Modifiers::NONE, None);
+    assert_eq!(app.doc.line_content(header + 3).as_deref(), Some("|  |  |"));
+    key(&mut app, &mut raster, &mut clip, &mut host, Key::Enter, Modifiers::NONE, None);
+    assert_eq!(app.doc.line_content(header + 3).as_deref(), Some(""));
+    let want = line_off(&mut app, header + 3, 0);
+    assert_eq!(app.caret, want);
+
+    // `+ Col` (shown while the caret is in the table) inserts right of the caret's cell.
+    key(&mut app, &mut raster, &mut clip, &mut host, Key::Up, Modifiers::NONE, None);
+    let (caret_line, _) = app.doc.byte_to_line_col(app.caret);
+    assert_eq!(caret_line, header + 2, "Up from below the table lands in its last row");
+    let pt = control(&app, MarkdownHitKind::TableAddCol { start_line: header });
+    click(&mut app, &mut raster, &mut clip, &mut host, pt);
+    assert_eq!(app.doc.line_content(header).as_deref(), Some("| A |  | B |"));
+    assert_eq!(app.doc.line_content(header + 2).as_deref(), Some("| one |  | two\\| |"));
+    let pt = control(&app, MarkdownHitKind::TableAddRow { start_line: header });
+    click(&mut app, &mut raster, &mut clip, &mut host, pt);
+    assert_eq!(app.doc.line_content(header + 3).as_deref(), Some("|  |  |  |"));
+}

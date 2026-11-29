@@ -133,6 +133,7 @@ extern "C" {
     fn mac_save_file_dialog(default_name: *const c_char) -> *mut c_char;
     fn mac_confirm_discard(file_name: *const c_char) -> c_int;
     fn mac_reveal_in_finder(path: *const c_char) -> c_int;
+    fn mac_open_url(url: *const c_char) -> c_int;
     fn mac_set_title(title: *const c_char);
     fn mac_set_cursor(cursor_id: u32);
     fn mac_request_redraw();
@@ -239,6 +240,8 @@ fn style_id(s: FontStyle) -> u32 {
         FontStyle::MonoItalic => 2,
         FontStyle::Ui => 3,
         FontStyle::UiBold => 4,
+        FontStyle::UiItalic => 5,
+        FontStyle::UiBoldItalic => 6,
     }
 }
 
@@ -512,6 +515,24 @@ impl PlatformHost for MacHost {
             Ok(())
         } else {
             Err("Could not reveal item in Finder".to_string())
+        }
+    }
+
+    fn open_url(&mut self, url: &str) -> Result<(), String> {
+        if !editor_platform::is_safe_external_url(url) {
+            return Err("Only http:// and https:// URLs can be opened".to_string());
+        }
+        if self.smoke_prefs.is_some() {
+            return Ok(());
+        }
+        let Ok(cs) = CString::new(url) else {
+            return Err("URL contains an interior NUL byte".to_string());
+        };
+        let ok = unsafe { mac_open_url(cs.as_ptr()) };
+        if ok != 0 {
+            Ok(())
+        } else {
+            Err("Could not open URL".to_string())
         }
     }
 }

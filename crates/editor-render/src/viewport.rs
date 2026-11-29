@@ -12,6 +12,7 @@ use editor_platform::{FontMetrics, FontStyle, GlyphRasterizer, PixelRect};
 
 use crate::atlas::GlyphAtlas;
 use crate::chrome::ImeComposition;
+use crate::code_line::cluster_cells;
 use crate::painter::Painter;
 use crate::theme::{px, Theme};
 
@@ -236,11 +237,7 @@ impl Viewport {
         let mut last_break_byte: Option<usize> = None;
 
         for (off, cluster) in grapheme_clusters(text) {
-            let mut cw = if cluster == "\t" {
-                self.tab_width - (col_cells % self.tab_width)
-            } else {
-                cluster_cell_width(cluster) as usize
-            };
+            let mut cw = cluster_cells(cluster, col_cells, self.tab_width);
             if col_cells > 0 && col_cells + cw > max_cells {
                 if let Some(brk) = last_break_byte {
                     if brk > seg_start {
@@ -890,12 +887,7 @@ impl Viewport {
             if off >= target {
                 break;
             }
-            if cluster == "\t" {
-                let step = self.tab_width - (col_cells % self.tab_width);
-                col_cells += step;
-            } else {
-                col_cells += cluster_cell_width(cluster) as usize;
-            }
+            col_cells += cluster_cells(cluster, col_cells, self.tab_width);
         }
         col_cells as f32 * cell_w
     }
@@ -939,11 +931,7 @@ impl Viewport {
         let max_cells = (max_w / cell_w).floor().max(4.0) as usize;
 
         for (off, cluster) in grapheme_clusters(text) {
-            let mut cw = if cluster == "\t" {
-                self.tab_width - (col_cells % self.tab_width)
-            } else {
-                cluster_cell_width(cluster) as usize
-            };
+            let mut cw = cluster_cells(cluster, col_cells, self.tab_width);
             if col_cells > 0 && col_cells + cw > max_cells {
                 if let Some(brk) = last_break_byte {
                     if brk > seg_start {
@@ -1078,11 +1066,7 @@ impl Viewport {
     fn x_to_col_bytes(&self, segment: &str, target_x: f32, cell_w: f32) -> usize {
         let mut col_cells = 0usize;
         for (off, cluster) in grapheme_clusters(segment) {
-            let cw = if cluster == "\t" {
-                self.tab_width - (col_cells % self.tab_width)
-            } else {
-                cluster_cell_width(cluster) as usize
-            };
+            let cw = cluster_cells(cluster, col_cells, self.tab_width);
             let start_x = col_cells as f32 * cell_w;
             let mid_x = start_x + (cw as f32 * cell_w) * 0.5;
             if target_x < mid_x {

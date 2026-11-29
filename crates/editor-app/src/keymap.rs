@@ -388,6 +388,7 @@ fn default_shortcuts() -> Vec<ShortcutEntry> {
         bind("toggle-comment", "Toggle line comment", "Editing", KeyScope::Document, vec![KeyChord::primary(Key::Char('/'))], Some("⌘/"), true, AppCommand::ToggleComment),
         bind("select-next-occurrence", "Select next occurrence", "Editing", KeyScope::Document, vec![KeyChord::primary(Key::Char('d'))], None, true, AppCommand::SelectNextOccurrence),
         bind("toggle-vim", "Toggle Vim mode", "Panes & View", KeyScope::Global, vec![KeyChord::primary_shift(Key::Char('v'))], None, true, AppCommand::ToggleVimMode),
+        bind("toggle-view-mode", "Toggle Source / Live Preview", "Panes & View", KeyScope::Global, vec![KeyChord::primary_alt(Key::Char('e'))], None, true, AppCommand::ToggleViewMode),
         bind("shortcuts", "Show keyboard shortcuts", "Panes & View", KeyScope::Global, vec![KeyChord::primary(Key::Char('k')), KeyChord::primary_shift(Key::Char('/')), KeyChord::primary_shift(Key::Char('?')), KeyChord::primary(Key::Char('?'))], Some("⌘K"), true, AppCommand::ShowShortcuts),
 
         // ── File & Navigation (extra) ──

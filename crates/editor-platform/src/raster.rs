@@ -12,6 +12,8 @@ pub enum FontStyle {
     MonoItalic,
     Ui,
     UiBold,
+    UiItalic,
+    UiBoldItalic,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]

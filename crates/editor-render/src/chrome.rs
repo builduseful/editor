@@ -438,6 +438,7 @@ pub struct StatusBarData<'a> {
     pub notice: Option<(&'a str, bool)>, // (message, is_error)
     pub vim_badge: Option<&'a str>,
     pub git_branch: Option<&'a str>,
+    pub view_mode_tag: Option<&'a str>,
 }
 
 pub fn status_bar_height_px(scale: f32) -> i32 {
@@ -580,10 +581,15 @@ pub fn draw_status_bar(
         ThemePreference::Light => "Light",
         ThemePreference::Dark => "Dark",
     };
+    let lang_text = if let Some(tag) = data.view_mode_tag {
+        format!("{} · {tag}", data.language.display_name())
+    } else {
+        data.language.display_name().to_string()
+    };
     let right_text = format!(
         "{}   {}   UTF-8   {}   {}   {}",
         pos_text,
-        data.language.display_name(),
+        lang_text,
         data.eol.display_badge(),
         wrap_text,
         theme_text

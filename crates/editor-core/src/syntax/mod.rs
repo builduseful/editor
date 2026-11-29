@@ -607,6 +607,15 @@ impl SyntaxCache {
         }
     }
 
+    /// Return the cached start `LexState` entering `line_idx` (after `catch_up_to(line_idx)`).
+    #[inline]
+    pub fn line_start_state(&self, line_idx: usize) -> LexState {
+        if self.language == Language::PLAIN_TEXT || line_idx == 0 {
+            return LexState::NORMAL;
+        }
+        self.get_end_state(line_idx - 1).unwrap_or(LexState::NORMAL)
+    }
+
     /// Lex `line_text` at `line_idx`, updating cached end state and emitting tokens into `out`.
     pub fn lex_line(
         &mut self,

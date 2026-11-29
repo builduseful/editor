@@ -24,8 +24,9 @@ pub use fs::{
 };
 pub use git::{GitFileStatus, GitRepo, GitStatusCache, GitStatusMap};
 pub use host::{
-    default_app_state_dir, default_reveal_in_file_manager_label, display_path_string, Clipboard,
-    HeadlessHost, HttpFetcher, MainLoopWaker, MemoryClipboard, PlatformHost,
+    default_app_state_dir, default_reveal_in_file_manager_label, display_path_string,
+    is_safe_external_url, Clipboard, HeadlessHost, HttpFetcher, MainLoopWaker, MemoryClipboard,
+    PlatformHost,
 };
 pub use ignore::{
     collect_ancestor_gitignores, is_gitignored, matches_path_filter, GitIgnoreLayer, IgnoreRules,

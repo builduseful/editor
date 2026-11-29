@@ -43,6 +43,7 @@ pub enum TabStripHit {
     ToggleSidebar,
     Tab(u32),
     CloseTab(u32),
+    ToggleViewMode,
     NewTab,
     ToggleZoom,
     OpenMenu,
@@ -71,12 +72,14 @@ pub struct TabStrip {
     hovered_tab: Option<u32>,
     hovered_close: Option<u32>,
     hovered_sidebar_btn: bool,
+    hovered_view_mode_btn: bool,
     tabs: Vec<RenderedTab>,
     divider_x: Option<i32>,
     pinned_count: usize,
     open_count: usize,
     tabs_clip_rect: PixelRect,
     sidebar_btn_rect: PixelRect,
+    view_mode_btn_rect: PixelRect,
     new_tab_rect: PixelRect,
     zoom_btn_rect: PixelRect,
     menu_btn_rect: PixelRect,
@@ -97,12 +100,14 @@ impl TabStrip {
             hovered_tab: None,
             hovered_close: None,
             hovered_sidebar_btn: false,
+            hovered_view_mode_btn: false,
             tabs: Vec::new(),
             divider_x: None,
             pinned_count: 0,
             open_count: 0,
             tabs_clip_rect: PixelRect::ZERO,
             sidebar_btn_rect: PixelRect::ZERO,
+            view_mode_btn_rect: PixelRect::ZERO,
             new_tab_rect: PixelRect::ZERO,
             zoom_btn_rect: PixelRect::ZERO,
             menu_btn_rect: PixelRect::ZERO,
@@ -121,23 +126,32 @@ impl TabStrip {
             _ => None,
         };
         let new_sb = hit == TabStripHit::ToggleSidebar;
+        let new_vm = hit == TabStripHit::ToggleViewMode;
         let changed = self.hovered_tab != new_tab
             || self.hovered_close != new_close
-            || self.hovered_sidebar_btn != new_sb;
+            || self.hovered_sidebar_btn != new_sb
+            || self.hovered_view_mode_btn != new_vm;
         self.hovered_tab = new_tab;
         self.hovered_close = new_close;
         self.hovered_sidebar_btn = new_sb;
+        self.hovered_view_mode_btn = new_vm;
         (changed, hit)
     }
 
     pub fn clear_hover(&mut self) -> bool {
         let changed = self.hovered_tab.is_some()
             || self.hovered_close.is_some()
-            || self.hovered_sidebar_btn;
+            || self.hovered_sidebar_btn
+            || self.hovered_view_mode_btn;
         self.hovered_tab = None;
         self.hovered_close = None;
         self.hovered_sidebar_btn = false;
+        self.hovered_view_mode_btn = false;
         changed
+    }
+
+    pub fn view_mode_btn_rect(&self) -> PixelRect {
+        self.view_mode_btn_rect
     }
 
     pub fn hit_test(&self, x_px: f32, y_px: f32) -> TabStripHit {
@@ -148,6 +162,9 @@ impl TabStrip {
         }
         if !self.sidebar_btn_rect.is_empty() && self.sidebar_btn_rect.contains(xi, yi) {
             return TabStripHit::ToggleSidebar;
+        }
+        if !self.view_mode_btn_rect.is_empty() && self.view_mode_btn_rect.contains(xi, yi) {
+            return TabStripHit::ToggleViewMode;
         }
         if self.zoom_btn_rect.contains(xi, yi) {
             return TabStripHit::ToggleZoom;
@@ -255,6 +272,7 @@ impl TabStrip {
         merge_active_bottom: bool,
         drop_indicator_x: Option<i32>,
         minimized_sidebar_side: Option<SidebarSide>,
+        view_toggle_label: Option<&str>,
         theme: &Theme,
         atlas: &mut GlyphAtlas,
         rasterizer: &mut dyn GlyphRasterizer,
@@ -265,6 +283,7 @@ impl TabStrip {
         self.pinned_count = 0;
         self.open_count = 0;
         self.sidebar_btn_rect = PixelRect::ZERO;
+        self.view_mode_btn_rect = PixelRect::ZERO;
         self.new_tab_rect = PixelRect::ZERO;
         self.zoom_btn_rect = PixelRect::ZERO;
         self.menu_btn_rect = PixelRect::ZERO;
@@ -381,6 +400,52 @@ impl TabStrip {
             atlas,
             rasterizer,
         );
+
+        // 4. Optional quiet File-Type View toggle pill (e.g. `Source` / `Preview`, single-pane only).
+        if let Some(label) = view_toggle_label {
+            let vfs = 11.0 * scale;
+            let vm = atlas.metrics(rasterizer, FontStyle::Ui, vfs);
+            let vw = Painter::measure_text_ui(label, FontStyle::Ui, vfs, atlas, rasterizer)
+                .ceil() as i32;
+            let pad_x = px(8.0, scale);
+            let pill_w = vw + pad_x * 2;
+            let pill_h = px(20.0, scale);
+            right_edge -= pill_w + px(6.0, scale);
+            let pr = PixelRect::new(
+                right_edge,
+                rect.y + (btn_h - pill_h) / 2,
+                pill_w,
+                pill_h,
+            );
+            self.view_mode_btn_rect = pr;
+            let bg = if self.hovered_view_mode_btn {
+                theme.current_line
+            } else {
+                theme.surface
+            };
+            let border = if self.hovered_view_mode_btn {
+                theme.border_control
+            } else {
+                theme.border_subtle
+            };
+            painter.fill_rounded_rect(pr, 4.0 * scale, bg);
+            painter.stroke_rounded_rect(pr, 4.0 * scale, hairline as f32, border);
+            let vbase = pr.y as f32 + (pr.h as f32 + vm.ascent - vm.descent) * 0.5;
+            painter.draw_text_ui(
+                (pr.x + pad_x) as f32,
+                vbase,
+                label,
+                FontStyle::Ui,
+                vfs,
+                if self.hovered_view_mode_btn {
+                    theme.text
+                } else {
+                    theme.text_muted
+                },
+                atlas,
+                rasterizer,
+            );
+        }
 
         // Clip region for scrollable tab pills.
         let tabs_right = (right_edge - px(4.0, scale)).max(left_edge);

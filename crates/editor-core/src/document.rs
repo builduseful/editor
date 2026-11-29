@@ -2,6 +2,7 @@
 //! incremental syntax cache, and atomic / APFS CoW persistence.
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use editor_platform::{FileRev, FileSystem, FsError};
@@ -17,6 +18,19 @@ use crate::syntax::{Language, SyntaxCache, TokenSpan};
 use crate::undo::{EditOp, UndoStack};
 
 const BINARY_PROBE_BYTES: usize = 8192;
+
+/// Process-wide stamp source for [`Document::id`] and [`Document::generation`].
+///
+/// Drawing both from one monotonically increasing counter makes every generation value unique
+/// across *all* documents, so any cache keyed by `generation()` (wrap layouts, Markdown Live
+/// Preview lines, height tables) can never mistake one buffer's content for another's — even
+/// when a pane swaps between two freshly opened files.
+static NEXT_STAMP: AtomicU64 = AtomicU64::new(1);
+
+#[inline]
+fn next_stamp() -> u64 {
+    NEXT_STAMP.fetch_add(1, Ordering::Relaxed)
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Eol {
@@ -143,6 +157,9 @@ pub struct Document {
     rev: FileRev,
     bom: bool,
     dominant_eol: Eol,
+    /// Stable identity of this logical document (survives edits, saves and reloads).
+    id: u64,
+    /// Process-unique content stamp; replaced on every mutation (see [`NEXT_STAMP`]).
     generation: u64,
 }
 
@@ -156,7 +173,8 @@ impl Document {
             rev: FileRev::default(),
             bom: false,
             dominant_eol: Eol::Lf,
-            generation: 1,
+            id: next_stamp(),
+            generation: next_stamp(),
         }
     }
 
@@ -172,7 +190,8 @@ impl Document {
             rev: FileRev::default(),
             bom: false,
             dominant_eol: eol,
-            generation: 1,
+            id: next_stamp(),
+            generation: next_stamp(),
         }
     }
 
@@ -195,7 +214,8 @@ impl Document {
             rev: base_rev,
             bom,
             dominant_eol: eol,
-            generation: 1,
+            id: next_stamp(),
+            generation: next_stamp(),
         }
     }
 
@@ -240,7 +260,8 @@ impl Document {
             rev: stat.rev,
             bom,
             dominant_eol: eol,
-            generation: 1,
+            id: next_stamp(),
+            generation: next_stamp(),
         })
     }
 
@@ -337,9 +358,17 @@ impl Document {
         self.tree.evict_page_cache();
     }
 
+    /// Process-unique content stamp: changes on every mutation and is never shared by two
+    /// documents, so `(generation)` alone is a sound cache key for derived layout.
     #[inline]
     pub fn generation(&self) -> u64 {
         self.generation
+    }
+
+    /// Stable identity of this logical document for per-document view state.
+    #[inline]
+    pub fn id(&self) -> u64 {
+        self.id
     }
 
     #[inline]
@@ -352,13 +381,19 @@ impl Document {
             return;
         }
         self.syntax.set_language(language);
-        self.generation += 1;
+        self.generation = next_stamp();
     }
 
     pub fn prepare_syntax_to(&mut self, target_line: usize) {
         let tree = &mut self.tree;
         self.syntax
             .catch_up_to(target_line, |l| tree.line_content(l));
+    }
+
+    /// Return the cached syntax `LexState` entering `line_idx` (catching up lazily if needed).
+    pub fn line_syntax_start_state(&mut self, line_idx: usize) -> crate::syntax::LexState {
+        self.prepare_syntax_to(line_idx);
+        self.syntax.line_start_state(line_idx)
     }
 
     #[inline]
@@ -617,7 +652,7 @@ impl Document {
             coalescable,
         );
         self.syntax.notify_edit(start_line, delta_lines);
-        self.generation += 1;
+        self.generation = next_stamp();
         Ok(after)
     }
 
@@ -698,7 +733,7 @@ impl Document {
         if earliest_line != usize::MAX {
             self.syntax.invalidate_from(earliest_line);
         }
-        self.generation += 1;
+        self.generation = next_stamp();
         Ok(result_ends)
     }
 
@@ -806,7 +841,7 @@ impl Document {
         if earliest_line != usize::MAX {
             self.syntax.invalidate_from(earliest_line);
         }
-        self.generation += 1;
+        self.generation = next_stamp();
         count
     }
 
@@ -925,7 +960,7 @@ impl Document {
         if !self.undo.is_dirty() {
             self.tree.set_clean();
         }
-        self.generation += 1;
+        self.generation = next_stamp();
         Some(cursor)
     }
 
@@ -976,7 +1011,7 @@ impl Document {
         if !self.undo.is_dirty() {
             self.tree.set_clean();
         }
-        self.generation += 1;
+        self.generation = next_stamp();
         Some(cursor)
     }
 
@@ -1227,7 +1262,7 @@ impl Document {
             self.syntax.set_language(Language::from_path(Some(&canonical)));
         }
         self.undo.mark_saved();
-        self.generation += 1;
+        self.generation = next_stamp();
         Ok(())
     }
 
@@ -1237,9 +1272,9 @@ impl Document {
         let prev_lang = self.language();
         let mut reloaded = Document::open(fs, &path)?;
         reloaded.set_language(prev_lang);
-        let gen = self.generation + 1;
+        let id = self.id;
         *self = reloaded;
-        self.generation = gen;
+        self.id = id;
         Ok(())
     }
 }

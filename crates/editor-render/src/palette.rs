@@ -2966,9 +2966,11 @@ impl CommandPalette {
                             cs
                         };
                         if ce_valid > cs {
-                            let pre_w = expand_tabs_cols(&line_str[..cs]) as f32 * cm.cell_width;
-                            let span_w =
-                                expand_tabs_cols(&line_str[cs..ce_valid]) as f32 * cm.cell_width;
+                            let pre_cols = crate::code_line::text_cells(&line_str[..cs], 0, 4);
+                            let span_cols =
+                                crate::code_line::text_cells(&line_str[cs..ce_valid], pre_cols, 4);
+                            let pre_w = pre_cols as f32 * cm.cell_width;
+                            let span_w = span_cols as f32 * cm.cell_width;
                             let hl = PixelRect::new(
                                 code_x + pre_w.floor() as i32,
                                 ly + px(1.0, scale),
@@ -3861,20 +3863,7 @@ fn push_chunk_hits(
 // Batched Preview Code Rendering & Helper Primitives
 // ============================================================================
 
-#[inline]
-fn expand_tabs_cols(s: &str) -> usize {
-    let mut cols = 0usize;
-    for ch in s.chars() {
-        if ch == '\t' {
-            cols += 4 - (cols % 4);
-        } else {
-            cols += 1;
-        }
-    }
-    cols
-}
-
-/// Paint a syntax-highlighted preview line by flushing contiguous token slices (splitting only on `\t`).
+/// Paint a syntax-highlighted preview line on the shared code grid (`code_line`).
 #[allow(clippy::too_many_arguments)]
 fn draw_preview_code_line(
     painter: &mut Painter,
@@ -3891,56 +3880,11 @@ fn draw_preview_code_line(
     if line.is_empty() {
         return;
     }
-    let mut x = start_x;
-    let mut col = 0usize;
-    let mut byte_pos = 0usize;
-    let mut span_idx = 0usize;
-
-    while byte_pos < line.len() {
-        while span_idx < spans.len() && (spans[span_idx].end as usize) <= byte_pos {
-            span_idx += 1;
-        }
-        let (seg_end, color, style) = if let Some(sp) = spans.get(span_idx) {
-            let s = sp.start as usize;
-            let e = (sp.end as usize).min(line.len());
-            if s > byte_pos {
-                (s.min(line.len()), theme.text, FontStyle::Mono)
-            } else {
-                let (c, st) = theme.syntax_font_style(sp.kind);
-                (e.max(byte_pos + 1), c, st)
-            }
-        } else {
-            (line.len(), theme.text, FontStyle::Mono)
-        };
-        let end = if line.is_char_boundary(seg_end) {
-            seg_end
-        } else {
-            line.len()
-        };
-        let seg = &line[byte_pos..end];
-
-        // Split only on tabs so each non-tab run renders in a single batched draw call!
-        let mut sub_start = 0usize;
-        for (rel, ch) in seg.char_indices() {
-            if ch == '\t' {
-                if rel > sub_start {
-                    let run = &seg[sub_start..rel];
-                    x = painter.draw_text_ui(x, baseline, run, style, font_px, color, atlas, rasterizer);
-                    col += run.chars().count();
-                }
-                let adv = 4 - (col % 4);
-                col += adv;
-                x += adv as f32 * cell_w;
-                sub_start = rel + 1;
-            }
-        }
-        if sub_start < seg.len() {
-            let run = &seg[sub_start..];
-            x = painter.draw_text_ui(x, baseline, run, style, font_px, color, atlas, rasterizer);
-            col += run.chars().count();
-        }
-        byte_pos = end;
-    }
+    let mut runs = Vec::new();
+    crate::code_line::resolve_styled_code_runs(line, spans, theme.text, theme, &mut runs);
+    crate::code_line::draw_code_runs(
+        painter, start_x, baseline, line, &runs, 0, font_px, cell_w, 4, atlas, rasterizer,
+    );
 }
 
 fn draw_toggle_pill(
