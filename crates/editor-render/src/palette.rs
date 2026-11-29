@@ -35,6 +35,7 @@ use editor_platform::{
 
 use crate::atlas::GlyphAtlas;
 use crate::painter::Painter;
+use crate::scrollbar::{OverlayScrollbarHit, VerticalOverlayScrollbar};
 use crate::text_input::TextInput;
 use crate::theme::{px, Theme};
 
@@ -55,6 +56,9 @@ const SYNC_HEAD_START_MS: u64 = 8;
 const STREAM_FLUSH_MS: u64 = 24;
 const PREVIEW_READ_BYTES: usize = 16 * 1024;
 const PREVIEW_MAX_LINES: usize = 180;
+/// Maximum file size promoted to a full-file preview when the user actively scrolls or drags
+/// the preview scrollbar; larger files stay safely windowed with an excerpt indicator.
+const PREVIEW_FULL_LOAD_MAX_BYTES: u64 = 2 * 1024 * 1024;
 const PREVIEW_MIN_WINDOW_PT: f32 = 760.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -354,18 +358,71 @@ struct SearchTask {
     progress: Arc<Mutex<SearchProgress>>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 struct PreviewBuffer {
     path: PathBuf,
     rel_path: String,
     dirty: bool,
+    file_len: u64,
     lines: Vec<String>,
-    token_lines: Vec<Vec<TokenSpan>>,
+    syntax: SyntaxCache,
     first_line_0based: usize,
     target_line_0based: usize,
     highlight_col: Option<(usize, usize)>,
     scroll_lines: usize,
+    fully_loaded: bool,
+    too_large_for_full_load: bool,
+    estimated_total_lines: usize,
     unavailable_reason: Option<&'static str>,
+}
+
+impl PreviewBuffer {
+    #[inline]
+    fn total_scroll_lines(&self) -> usize {
+        if self.fully_loaded || self.too_large_for_full_load {
+            self.lines.len()
+        } else {
+            self.estimated_total_lines
+                .max(self.first_line_0based + self.lines.len())
+        }
+    }
+
+    #[inline]
+    fn current_scroll_line(&self) -> usize {
+        if self.fully_loaded || self.too_large_for_full_load {
+            self.scroll_lines
+        } else {
+            self.first_line_0based + self.scroll_lines
+        }
+    }
+}
+
+fn split_preview_lines(bytes: &[u8], max_lines: Option<usize>) -> Vec<String> {
+    let mut lines = Vec::new();
+    let limit = max_lines.unwrap_or(usize::MAX);
+    for raw_line in bytes.split(|&b| b == b'\n').take(limit) {
+        let trimmed = raw_line.strip_suffix(b"\r").unwrap_or(raw_line);
+        let s = String::from_utf8_lossy(trimmed);
+        if s.len() > 400 {
+            let clipped: String = s.chars().take(240).collect();
+            lines.push(clipped);
+        } else {
+            lines.push(s.into_owned());
+        }
+    }
+    lines
+}
+
+fn format_preview_bytes(bytes: u64) -> String {
+    const MIB: f64 = 1024.0 * 1024.0;
+    const KIB: f64 = 1024.0;
+    if bytes as f64 >= MIB {
+        format!("{:.1} MB", bytes as f64 / MIB)
+    } else if bytes >= 1024 {
+        format!("{:.0} KB", bytes as f64 / KIB)
+    } else {
+        format!("{bytes} B")
+    }
 }
 
 pub struct CommandPalette {
@@ -393,6 +450,7 @@ pub struct CommandPalette {
     pub items: Vec<PaletteItem>,
     pub selected: usize,
     scroll_row: usize,
+    list_scroll_pinned: bool,
     last_visible_rows: usize,
     pub status_summary: String,
     // Remembered Search in Files state for zero-friction resume on `⇧⌘F`.
@@ -418,6 +476,11 @@ pub struct CommandPalette {
     // Single-item lazy syntax-highlighted preview (dropped on `close()`).
     preview: Option<PreviewBuffer>,
     preview_visible_lines: usize,
+    preview_token_scratch: Vec<TokenSpan>,
+    list_scrollbar: VerticalOverlayScrollbar,
+    preview_scrollbar: VerticalOverlayScrollbar,
+    last_draw_scale: f32,
+    last_preview_code_rect: PixelRect,
     // Hit-test layout rects from last draw.
     card_rect: PixelRect,
     list_rect: PixelRect,
@@ -467,6 +530,7 @@ impl CommandPalette {
             items: Vec::new(),
             selected: 0,
             scroll_row: 0,
+            list_scroll_pinned: true,
             last_visible_rows: 10,
             status_summary: String::new(),
             last_search_query: String::new(),
@@ -484,6 +548,11 @@ impl CommandPalette {
             search_timed_out: false,
             preview: None,
             preview_visible_lines: 20,
+            preview_token_scratch: Vec::new(),
+            list_scrollbar: VerticalOverlayScrollbar::new(),
+            preview_scrollbar: VerticalOverlayScrollbar::new(),
+            last_draw_scale: 1.0,
+            last_preview_code_rect: PixelRect::ZERO,
             card_rect: PixelRect::ZERO,
             list_rect: PixelRect::ZERO,
             preview_rect: PixelRect::ZERO,
@@ -578,6 +647,38 @@ impl CommandPalette {
             .map(|p| (p.path.as_path(), p.target_line_0based, p.scroll_lines))
     }
 
+    pub fn preview_line_count(&self) -> usize {
+        self.preview.as_ref().map_or(0, |p| p.lines.len())
+    }
+
+    pub fn preview_is_fully_loaded(&self) -> bool {
+        self.preview.as_ref().is_some_and(|p| p.fully_loaded)
+    }
+
+    pub fn preview_scrollbar_thumb(&self) -> PixelRect {
+        self.preview_scrollbar.thumb_rect()
+    }
+
+    pub fn preview_scrollbar_track(&self) -> PixelRect {
+        self.preview_scrollbar.track_rect()
+    }
+
+    pub fn list_scrollbar_thumb(&self) -> PixelRect {
+        self.list_scrollbar.thumb_rect()
+    }
+
+    pub fn list_scrollbar_track(&self) -> PixelRect {
+        self.list_scrollbar.track_rect()
+    }
+
+    pub fn scroll_row(&self) -> usize {
+        self.scroll_row
+    }
+
+    pub fn is_dragging_scrollbar(&self) -> bool {
+        self.list_scrollbar.is_dragging() || self.preview_scrollbar.is_dragging()
+    }
+
     pub fn close(&mut self) {
         if self.mode == PaletteMode::ProjectSearch {
             self.last_search_query = self.input.text.clone();
@@ -597,6 +698,11 @@ impl CommandPalette {
         self.item_rects.clear();
         self.clear_slab();
         self.preview = None;
+        self.preview_token_scratch.clear();
+        self.list_scrollbar.reset();
+        self.preview_scrollbar.reset();
+        self.list_scroll_pinned = true;
+        self.last_preview_code_rect = PixelRect::ZERO;
         self.regex_error = None;
     }
 
@@ -802,6 +908,9 @@ impl CommandPalette {
         self.replace_input.focused = false;
         self.selected = 0;
         self.scroll_row = 0;
+        self.list_scroll_pinned = true;
+        self.list_scrollbar.reset();
+        self.preview_scrollbar.reset();
         self.preview = None;
         self.dirty_files.clear();
         self.regex_error = None;
@@ -832,6 +941,9 @@ impl CommandPalette {
         self.replace_input.focused = false;
         self.selected = 0;
         self.scroll_row = 0;
+        self.list_scroll_pinned = true;
+        self.list_scrollbar.reset();
+        self.preview_scrollbar.reset();
         self.regex_error = None;
         self.all_commands.clear();
         self.dirty_files = dirty_files;
@@ -874,6 +986,9 @@ impl CommandPalette {
         self.replace_input.focused = false;
         self.selected = 0;
         self.scroll_row = 0;
+        self.list_scroll_pinned = true;
+        self.list_scrollbar.reset();
+        self.preview_scrollbar.reset();
         self.all_commands.clear();
         self.dirty_files = dirty_files;
         self.ensure_file_index(fs, root);
@@ -1028,6 +1143,7 @@ impl CommandPalette {
         self.items.clear();
         self.selected = 0;
         self.scroll_row = 0;
+        self.list_scroll_pinned = true;
         let query = self.input.text.trim();
         if query.is_empty() {
             for cmd in &self.all_commands {
@@ -1323,6 +1439,7 @@ impl CommandPalette {
         self.items.clear();
         self.selected = 0;
         self.scroll_row = 0;
+        self.list_scroll_pinned = true;
         self.regex_error = None;
         let query = if self.mode == PaletteMode::ProjectSearch {
             self.input.text.as_str()
@@ -1433,6 +1550,7 @@ impl CommandPalette {
     }
 
     fn sync_scroll_to_selected(&mut self) {
+        self.list_scroll_pinned = true;
         let vis = self.last_visible_rows.max(1);
         if self.selected < self.scroll_row {
             self.scroll_row = self.selected;
@@ -1444,10 +1562,12 @@ impl CommandPalette {
     fn ensure_preview(&mut self, fs: &dyn FileSystem) {
         if !matches!(self.mode, PaletteMode::QuickOpen | PaletteMode::ProjectSearch) {
             self.preview = None;
+            self.preview_scrollbar.reset();
             return;
         }
         let Some(item) = self.items.get(self.selected) else {
             self.preview = None;
+            self.preview_scrollbar.reset();
             return;
         };
         let target_line = item.line_0based.unwrap_or(0);
@@ -1463,6 +1583,7 @@ impl CommandPalette {
                 return;
             }
         }
+        self.preview_scrollbar.end_drag();
 
         let rel_path = self
             .root
@@ -1470,26 +1591,31 @@ impl CommandPalette {
             .and_then(|r| item.path.strip_prefix(r).ok())
             .map(|p| p.to_string_lossy().into_owned())
             .unwrap_or_else(|| item.path.to_string_lossy().into_owned());
+        let lang = Language::from_path(Some(&item.path));
 
-        let (raw_bytes, win_start, dirty) = if let Some((_, mem)) =
+        let (raw_bytes, win_start, file_len, dirty) = if let Some((_, mem)) =
             self.dirty_files.iter().find(|(p, _)| p == &item.path)
         {
             let anchor = (item.byte_offset.unwrap_or(0) as usize).min(mem.len());
             let start = anchor.saturating_sub(4096);
             let end = (start + PREVIEW_READ_BYTES).min(mem.len());
-            (mem[start..end].to_vec(), start as u64, true)
+            (mem[start..end].to_vec(), start as u64, mem.len() as u64, true)
         } else {
             let Ok(handle) = fs.open_read(&item.path) else {
                 self.preview = Some(PreviewBuffer {
                     path: item.path.clone(),
                     rel_path,
                     dirty: false,
+                    file_len: 0,
                     lines: Vec::new(),
-                    token_lines: Vec::new(),
+                    syntax: SyntaxCache::new(Language::PLAIN_TEXT),
                     first_line_0based: 0,
                     target_line_0based: target_line,
                     highlight_col,
                     scroll_lines: 0,
+                    fully_loaded: true,
+                    too_large_for_full_load: false,
+                    estimated_total_lines: 0,
                     unavailable_reason: Some("File unreadable"),
                 });
                 return;
@@ -1500,12 +1626,16 @@ impl CommandPalette {
                     path: item.path.clone(),
                     rel_path,
                     dirty: false,
+                    file_len: 0,
                     lines: Vec::new(),
-                    token_lines: Vec::new(),
+                    syntax: SyntaxCache::new(Language::PLAIN_TEXT),
                     first_line_0based: 0,
                     target_line_0based: 0,
                     highlight_col: None,
                     scroll_lines: 0,
+                    fully_loaded: true,
+                    too_large_for_full_load: false,
+                    estimated_total_lines: 0,
                     unavailable_reason: Some("Empty file"),
                 });
                 return;
@@ -1522,7 +1652,7 @@ impl CommandPalette {
                 }
             }
             buf.truncate(got);
-            (buf, start, false)
+            (buf, start, len, false)
         };
 
         if find_byte(&raw_bytes[..raw_bytes.len().min(8192)], 0).is_some() {
@@ -1530,12 +1660,16 @@ impl CommandPalette {
                 path: item.path.clone(),
                 rel_path,
                 dirty,
+                file_len,
                 lines: Vec::new(),
-                token_lines: Vec::new(),
+                syntax: SyntaxCache::new(Language::PLAIN_TEXT),
                 first_line_0based: 0,
                 target_line_0based: target_line,
                 highlight_col: None,
                 scroll_lines: 0,
+                fully_loaded: true,
+                too_large_for_full_load: false,
+                estimated_total_lines: 0,
                 unavailable_reason: Some("Binary file — preview unavailable"),
             });
             return;
@@ -1572,26 +1706,20 @@ impl CommandPalette {
                 0
             };
 
-        let mut lines = Vec::new();
-        for raw_line in usable.split(|&b| b == b'\n').take(PREVIEW_MAX_LINES) {
-            let trimmed = raw_line.strip_suffix(b"\r").unwrap_or(raw_line);
-            let s = String::from_utf8_lossy(trimmed);
-            if s.len() > 400 {
-                let clipped: String = s.chars().take(240).collect();
-                lines.push(clipped);
-            } else {
-                lines.push(s.into_owned());
-            }
-        }
-
-        let lang = Language::from_path(Some(&item.path));
-        let mut cache = SyntaxCache::new(lang);
-        let mut token_lines = Vec::with_capacity(lines.len());
-        for (idx, line) in lines.iter().enumerate() {
-            let mut spans = Vec::new();
-            cache.lex_line(idx, line, &mut spans);
-            token_lines.push(spans);
-        }
+        let total_usable_lines = count_byte(usable, b'\n') + 1;
+        let lines = split_preview_lines(usable, Some(PREVIEW_MAX_LINES));
+        let reached_eof = win_start + raw_bytes.len() as u64 >= file_len;
+        let fully_loaded =
+            win_start == 0 && reached_eof && total_usable_lines <= PREVIEW_MAX_LINES;
+        let too_large_for_full_load = !fully_loaded && file_len > PREVIEW_FULL_LOAD_MAX_BYTES;
+        let estimated_total_lines = if fully_loaded {
+            lines.len()
+        } else {
+            let sample_bytes = usable.len().max(1) as f64;
+            let sample_lines = total_usable_lines.max(1) as f64;
+            let est = ((file_len as f64) * sample_lines / sample_bytes).ceil() as usize;
+            est.max(first_line_0based + lines.len())
+        };
 
         let rel_target = target_line.saturating_sub(first_line_0based);
         let half = (self.preview_visible_lines / 2).max(4);
@@ -1605,17 +1733,88 @@ impl CommandPalette {
             path: item.path.clone(),
             rel_path,
             dirty,
+            file_len,
             lines,
-            token_lines,
+            syntax: SyntaxCache::new(lang),
             first_line_0based,
             target_line_0based: target_line,
             highlight_col,
             scroll_lines,
+            fully_loaded,
+            too_large_for_full_load,
+            estimated_total_lines,
             unavailable_reason: None,
         });
     }
 
-    pub fn scroll_preview(&mut self, delta_lines: isize) -> bool {
+    /// Lazily promote a bounded initial preview (`<= PREVIEW_FULL_LOAD_MAX_BYTES`) to the full
+    /// file the first time the user actively scrolls or drags the preview scrollbar, preserving
+    /// the exact top visible line with zero visual jump and lazy on-demand syntax lexing.
+    fn ensure_full_preview(&mut self, fs: &dyn FileSystem) {
+        let Some(ref p) = self.preview else {
+            return;
+        };
+        if p.fully_loaded || p.too_large_for_full_load || p.unavailable_reason.is_some() {
+            return;
+        }
+        let path = p.path.clone();
+        let file_len = p.file_len;
+        if file_len > PREVIEW_FULL_LOAD_MAX_BYTES {
+            if let Some(ref mut cur) = self.preview {
+                cur.too_large_for_full_load = true;
+            }
+            return;
+        }
+
+        let bytes = if let Some((_, mem)) = self.dirty_files.iter().find(|(dp, _)| dp == &path) {
+            if mem.len() as u64 > PREVIEW_FULL_LOAD_MAX_BYTES {
+                if let Some(ref mut cur) = self.preview {
+                    cur.too_large_for_full_load = true;
+                }
+                return;
+            }
+            mem.clone()
+        } else {
+            let Ok(handle) = fs.open_read(&path) else {
+                return;
+            };
+            let len = handle.len();
+            if len > PREVIEW_FULL_LOAD_MAX_BYTES {
+                if let Some(ref mut cur) = self.preview {
+                    cur.too_large_for_full_load = true;
+                }
+                return;
+            }
+            let mut buf = vec![0u8; len as usize];
+            let mut got = 0usize;
+            while got < buf.len() {
+                match handle.read_at(got as u64, &mut buf[got..]) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => got += n,
+                }
+            }
+            buf.truncate(got);
+            buf
+        };
+
+        let full_lines = split_preview_lines(&bytes, None);
+        let vis = self.preview_visible_lines.max(1);
+        let lang = Language::from_path(Some(&path));
+        if let Some(ref mut cur) = self.preview {
+            let real_top = cur.first_line_0based + cur.scroll_lines;
+            let max_scroll = full_lines.len().saturating_sub(vis);
+            cur.file_len = bytes.len() as u64;
+            cur.lines = full_lines;
+            cur.syntax = SyntaxCache::new(lang);
+            cur.first_line_0based = 0;
+            cur.scroll_lines = real_top.min(max_scroll);
+            cur.fully_loaded = true;
+            cur.estimated_total_lines = cur.lines.len();
+        }
+    }
+
+    pub fn scroll_preview(&mut self, fs: &dyn FileSystem, delta_lines: isize) -> bool {
+        self.ensure_full_preview(fs);
         let Some(ref mut p) = self.preview else {
             return false;
         };
@@ -1658,7 +1857,7 @@ impl CommandPalette {
             return false;
         }
         if !self.preview_rect.is_empty() && self.preview_rect.contains(xi, yi) {
-            return self.scroll_preview(step);
+            return self.scroll_preview(fs, step);
         }
         if self.list_rect.contains(xi, yi) && !self.items.is_empty() {
             let next = if step < 0 {
@@ -1752,12 +1951,12 @@ impl CommandPalette {
                 }
                 Key::Char('d') | Key::Char('D') => {
                     let half = (self.preview_visible_lines / 2).max(4) as isize;
-                    self.scroll_preview(half);
+                    self.scroll_preview(fs, half);
                     return (PaletteAction::Changed, None);
                 }
                 Key::Char('u') | Key::Char('U') => {
                     let half = (self.preview_visible_lines / 2).max(4) as isize;
-                    self.scroll_preview(-half);
+                    self.scroll_preview(fs, -half);
                     return (PaletteAction::Changed, None);
                 }
                 Key::Char('v') | Key::Char('V') if self.mode != PaletteMode::Commands => {
@@ -1901,6 +2100,60 @@ impl CommandPalette {
                 return self.prepare_replace_all(fs);
             }
         }
+        // Check preview and results-list scrollbars BEFORE item row hit-testing so clicks on a
+        // scrollbar never accidentally open a file or fall through.
+        let prev_sb_hit = self.preview_scrollbar.hit_test(x_px, y_px);
+        if prev_sb_hit != OverlayScrollbarHit::None {
+            self.ensure_full_preview(fs);
+            let vis = self.preview_visible_lines.max(1);
+            if let Some(ref mut p) = self.preview {
+                let total = p.total_scroll_lines();
+                let cur = p.current_scroll_line();
+                self.preview_scrollbar.update_geometry(
+                    self.last_preview_code_rect,
+                    cur as f32,
+                    vis as f32,
+                    total as f32,
+                    self.last_draw_scale,
+                );
+                let max_scroll = p.lines.len().saturating_sub(vis);
+                match prev_sb_hit {
+                    OverlayScrollbarHit::Thumb => {
+                        self.preview_scrollbar.begin_drag(y_px, p.scroll_lines as f32);
+                    }
+                    OverlayScrollbarHit::TrackAbove | OverlayScrollbarHit::TrackBelow => {
+                        if let Some(next) = self
+                            .preview_scrollbar
+                            .page_scroll(prev_sb_hit, p.scroll_lines as f32)
+                        {
+                            p.scroll_lines = (next.round() as usize).min(max_scroll);
+                        }
+                    }
+                    OverlayScrollbarHit::None => {}
+                }
+            }
+            return PaletteAction::Changed;
+        }
+        let list_sb_hit = self.list_scrollbar.hit_test(x_px, y_px);
+        if list_sb_hit != OverlayScrollbarHit::None {
+            self.list_scroll_pinned = false;
+            let max_scroll = self.items.len().saturating_sub(self.last_visible_rows.max(1));
+            match list_sb_hit {
+                OverlayScrollbarHit::Thumb => {
+                    self.list_scrollbar.begin_drag(y_px, self.scroll_row as f32);
+                }
+                OverlayScrollbarHit::TrackAbove | OverlayScrollbarHit::TrackBelow => {
+                    if let Some(next) = self
+                        .list_scrollbar
+                        .page_scroll(list_sb_hit, self.scroll_row as f32)
+                    {
+                        self.scroll_row = (next.round() as usize).min(max_scroll);
+                    }
+                }
+                OverlayScrollbarHit::None => {}
+            }
+            return PaletteAction::Changed;
+        }
         for &(idx, rect) in &self.item_rects {
             if rect.contains(xi, yi) {
                 self.selected = idx;
@@ -1908,6 +2161,61 @@ impl CommandPalette {
             }
         }
         PaletteAction::None
+    }
+
+    /// Update scrollbar dragging or hover highlight on pointer movement.
+    /// Returns `true` when the palette needs a redraw.
+    pub fn handle_mouse_move(&mut self, x_px: f32, y_px: f32) -> bool {
+        if !self.is_open() {
+            return false;
+        }
+        if self.preview_scrollbar.is_dragging() {
+            if let Some(target) = self.preview_scrollbar.drag_to(y_px) {
+                let vis = self.preview_visible_lines.max(1);
+                if let Some(ref mut p) = self.preview {
+                    let max_scroll = p.lines.len().saturating_sub(vis);
+                    let next = (target.round() as usize).min(max_scroll);
+                    if next != p.scroll_lines {
+                        p.scroll_lines = next;
+                        return true;
+                    }
+                }
+            }
+            return false;
+        }
+        if self.list_scrollbar.is_dragging() {
+            if let Some(target) = self.list_scrollbar.drag_to(y_px) {
+                let max_scroll = self.items.len().saturating_sub(self.last_visible_rows.max(1));
+                let next = (target.round() as usize).min(max_scroll);
+                if next != self.scroll_row {
+                    self.scroll_row = next;
+                    return true;
+                }
+            }
+            return false;
+        }
+        let h_prev = self.preview_scrollbar.set_hover(x_px, y_px);
+        let h_list = self.list_scrollbar.set_hover(x_px, y_px);
+        h_prev || h_list
+    }
+
+    /// Finish any active scrollbar drag on pointer release. Returns `true` if redraw is needed.
+    pub fn handle_mouse_up(&mut self) -> bool {
+        let d_prev = self.preview_scrollbar.end_drag();
+        let d_list = self.list_scrollbar.end_drag();
+        d_prev || d_list
+    }
+
+    /// True if `(x_px, y_px)` lies over an editable input box inside the palette.
+    pub fn is_over_input(&self, x_px: f32, y_px: f32) -> bool {
+        if !self.is_open() {
+            return false;
+        }
+        let xi = x_px.round() as i32;
+        let yi = y_px.round() as i32;
+        self.query_rect.contains(xi, yi)
+            || (!self.filter_rect.is_empty() && self.filter_rect.contains(xi, yi))
+            || (!self.replace_rect.is_empty() && self.replace_rect.contains(xi, yi))
     }
 
     pub fn draw(
@@ -1923,14 +2231,18 @@ impl CommandPalette {
             self.card_rect = PixelRect::ZERO;
             self.list_rect = PixelRect::ZERO;
             self.preview_rect = PixelRect::ZERO;
+            self.last_preview_code_rect = PixelRect::ZERO;
             self.btn_case = PixelRect::ZERO;
             self.btn_word = PixelRect::ZERO;
             self.btn_regex = PixelRect::ZERO;
             self.item_rects.clear();
+            self.list_scrollbar.clear_geometry();
+            self.preview_scrollbar.clear_geometry();
             return;
         }
 
         let scale = painter.scale();
+        self.last_draw_scale = scale;
         let hairline = (1.0 * scale).round().max(1.0) as i32;
         painter.fill_rect(bounds, theme.scrim);
 
@@ -2215,8 +2527,21 @@ impl CommandPalette {
         // 3a. Results list.
         self.item_rects.clear();
         let visible_rows = ((list_rect.h / row_h.max(1)) as usize).max(1);
+        let prev_visible_rows = self.last_visible_rows;
         self.last_visible_rows = visible_rows;
-        self.sync_scroll_to_selected();
+        if self.list_scroll_pinned || visible_rows != prev_visible_rows {
+            self.sync_scroll_to_selected();
+        }
+        let max_list_scroll = self.items.len().saturating_sub(visible_rows);
+        if self.scroll_row > max_list_scroll {
+            self.scroll_row = max_list_scroll;
+        }
+        let has_list_scrollbar = self.items.len() > visible_rows;
+        let row_w = if has_list_scrollbar {
+            (list_rect.w - px(10.0, scale)).max(0)
+        } else {
+            list_rect.w
+        };
 
         painter.push_clip(list_rect);
         let font_px = 12.5 * scale;
@@ -2250,7 +2575,7 @@ impl CommandPalette {
             for (slot, idx) in (start_idx..end_idx).enumerate() {
                 let item = &self.items[idx];
                 let ry = list_rect.y + (slot as i32) * row_h;
-                let r = PixelRect::new(list_rect.x, ry, list_rect.w, row_h);
+                let r = PixelRect::new(list_rect.x, ry, row_w, row_h);
                 self.item_rects.push((idx, r));
 
                 if idx == self.selected {
@@ -2378,11 +2703,26 @@ impl CommandPalette {
                 }
             }
         }
+        if has_list_scrollbar {
+            self.list_scrollbar.update_and_draw(
+                painter,
+                list_rect,
+                self.scroll_row as f32,
+                visible_rows as f32,
+                self.items.len() as f32,
+                theme,
+            );
+        } else {
+            self.list_scrollbar.clear_geometry();
+        }
         painter.pop_clip();
 
         // 3b. Right-hand Live Syntax-Highlighted Preview Pane.
         if show_preview && !preview_rect.is_empty() {
             self.draw_preview(painter, preview_rect, theme, atlas, rasterizer);
+        } else {
+            self.preview_scrollbar.clear_geometry();
+            self.last_preview_code_rect = PixelRect::ZERO;
         }
 
         // 4. Footer hint strip.
@@ -2436,7 +2776,9 @@ impl CommandPalette {
         painter.push_clip(rect);
         painter.fill_rect(rect, theme.page);
 
-        let Some(ref preview) = self.preview else {
+        let Some(ref mut preview) = self.preview else {
+            self.preview_scrollbar.clear_geometry();
+            self.last_preview_code_rect = PixelRect::ZERO;
             let font_px = 12.0 * scale;
             let fm = atlas.metrics(rasterizer, FontStyle::Ui, font_px);
             painter.draw_text_ui(
@@ -2453,7 +2795,7 @@ impl CommandPalette {
             return;
         };
 
-        // Preview header bar: `relative/path.rs` (+ `•` if unsaved) and `Ln N`.
+        // Preview header bar: `relative/path.rs` (+ `•` if unsaved) and `Ln N` (+ excerpt note for >2 MB files).
         let hdr_px = 11.0 * scale;
         let hm = atlas.metrics(rasterizer, FontStyle::Ui, hdr_px);
         let hbase = rect.y as f32 + (header_h as f32 + hm.ascent - hm.descent) * 0.5;
@@ -2462,7 +2804,15 @@ impl CommandPalette {
         } else {
             preview.rel_path.clone()
         };
-        let ln_label = format!("Ln {}", preview.target_line_0based + 1);
+        let ln_label = if preview.too_large_for_full_load {
+            format!(
+                "Excerpt ({}) · Ln {}",
+                format_preview_bytes(preview.file_len),
+                preview.target_line_0based + 1
+            )
+        } else {
+            format!("Ln {}", preview.target_line_0based + 1)
+        };
         let lw = Painter::measure_text_ui(&ln_label, FontStyle::Mono, hdr_px, atlas, rasterizer);
         let right_x = (rect.right() - pad) as f32 - lw;
         painter.push_clip(PixelRect::new(
@@ -2503,6 +2853,7 @@ impl CommandPalette {
             rect.w,
             (rect.h - header_h - hairline).max(0),
         );
+        self.last_preview_code_rect = code_rect;
         painter.fill_rect(code_rect, theme.surface);
         let code_clip = PixelRect::new(
             code_rect.x,
@@ -2513,6 +2864,7 @@ impl CommandPalette {
         painter.push_clip(code_clip);
 
         if let Some(reason) = preview.unavailable_reason {
+            self.preview_scrollbar.clear_geometry();
             let font_px = 12.0 * scale;
             let fm = atlas.metrics(rasterizer, FontStyle::Ui, font_px);
             painter.draw_text_ui(
@@ -2536,6 +2888,11 @@ impl CommandPalette {
         let vis_lines = ((code_rect.h / line_h.max(1)) as usize).max(1);
         self.preview_visible_lines = vis_lines;
 
+        let max_loaded_scroll = preview.lines.len().saturating_sub(vis_lines);
+        if preview.scroll_lines > max_loaded_scroll {
+            preview.scroll_lines = max_loaded_scroll;
+        }
+
         let max_line_num = preview.first_line_0based + preview.lines.len();
         let digits = max_line_num.max(1).to_string().len().max(3);
         let gutter_w = ((digits as f32 + 1.5) * cm.cell_width).ceil() as i32 + px(8.0, scale);
@@ -2543,6 +2900,15 @@ impl CommandPalette {
 
         let start = preview.scroll_lines.min(preview.lines.len());
         let end = (start + vis_lines + 1).min(preview.lines.len());
+
+        // Lazy incremental syntax catch-up for ONLY the visible window (bounded to 256-line
+        // warm-up on huge jumps, zero upfront pre-lexing).
+        {
+            let lines_ref = &preview.lines;
+            preview
+                .syntax
+                .catch_up_to(start, |i| lines_ref.get(i).cloned());
+        }
 
         for (vis_idx, line_idx) in (start..end).enumerate() {
             let real_line = preview.first_line_0based + line_idx;
@@ -2604,17 +2970,16 @@ impl CommandPalette {
                 }
             }
 
-            let spans = preview
-                .token_lines
-                .get(line_idx)
-                .map(Vec::as_slice)
-                .unwrap_or(&[]);
+            self.preview_token_scratch.clear();
+            preview
+                .syntax
+                .lex_line(line_idx, line_str, &mut self.preview_token_scratch);
             draw_preview_code_line(
                 painter,
                 code_x as f32,
                 baseline,
                 line_str,
-                spans,
+                &self.preview_token_scratch,
                 code_px,
                 cm.cell_width,
                 theme,
@@ -2624,6 +2989,16 @@ impl CommandPalette {
         }
 
         painter.pop_clip();
+        let total_lines = preview.total_scroll_lines();
+        let cur_line = preview.current_scroll_line();
+        self.preview_scrollbar.update_and_draw(
+            painter,
+            code_rect,
+            cur_line as f32,
+            vis_lines as f32,
+            total_lines as f32,
+            theme,
+        );
         painter.pop_clip();
     }
 }

@@ -646,19 +646,21 @@ impl ShortcutsOverlay {
 
         // Quiet scrollbar thumb when list overflows.
         if max_scroll > 0.0 && list_rect.h > 0 {
-            let thumb_w = px(4.0, scale);
-            let thumb_h = ((list_rect.h as f32 * list_rect.h as f32) / total_h as f32)
-                .max(24.0 * scale)
-                .min(list_rect.h as f32)
-                .round() as i32;
-            let travel = (list_rect.h - thumb_h).max(0);
-            let frac = (self.scroll_y_px / max_scroll).clamp(0.0, 1.0);
-            let ty = list_rect.y + (frac * travel as f32).round() as i32;
-            painter.fill_rounded_rect(
-                PixelRect::new(list_rect.right() - thumb_w - px(2.0, scale), ty, thumb_w, thumb_h),
-                thumb_w as f32 * 0.5,
-                theme.border_control.with_alpha(120),
+            let track = crate::scrollbar::vertical_track_rect(list_rect, scale);
+            let thumb = crate::scrollbar::compute_v_thumb(
+                track,
+                self.scroll_y_px,
+                list_rect.h as f32,
+                total_h as f32,
+                scale,
             );
+            if !thumb.is_empty() {
+                painter.fill_rounded_rect(
+                    thumb,
+                    thumb.w as f32 * 0.5,
+                    theme.border_control.with_alpha(120),
+                );
+            }
         }
 
         painter.pop_clip();

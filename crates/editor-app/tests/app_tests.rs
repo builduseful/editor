@@ -7174,3 +7174,244 @@ fn split_pane_pin_jumps_header_focus_and_palette_split_open() {
     );
     assert_eq!(app.doc.file_name(), "a.rs");
 }
+
+#[test]
+fn palette_list_and_preview_scrollbars_and_lazy_large_file_promotion() {
+    use editor_platform::{AppCommand, InputEvent, Modifiers, MouseButton};
+    use std::path::Path;
+
+    let fs = Arc::new(MemoryFileSystem::new());
+    fs.add_file("/ws/short.rs", b"fn short() {\n    let x = 1;\n}\n".to_vec());
+    // Build a 600-line (>24 KB) Rust file with a unique marker on line 450 (0-based 449).
+    let mut big = String::new();
+    for i in 1..=600 {
+        if i == 450 {
+            big.push_str("fn unique_deep_preview_marker_450() -> usize { 450 }\n");
+        } else {
+            big.push_str(&format!(
+                "pub fn sample_function_{i:04}(value: usize) -> usize {{ value + {i} }}\n"
+            ));
+        }
+    }
+    assert!(big.len() > 24 * 1024);
+    fs.add_file("/ws/big.rs", big.into_bytes());
+    // Add 30 extra files so the Quick Open results list overflows and needs a scrollbar.
+    for i in 0..30 {
+        fs.add_file(
+            &format!("/ws/extra_{i:02}.rs"),
+            format!("// extra file {i}\n").into_bytes(),
+        );
+    }
+
+    let mut app = EditorApp::new(fs.clone(), 1200, 760, 1.0);
+    let mut raster = BuiltinBitmapRasterizer;
+    let mut clip = MemoryClipboard::new();
+    let mut host = HeadlessHost::new();
+    app.open_folder(Path::new("/ws"), &mut host);
+
+    // 1. Open Quick Open -> results list overflows -> list scrollbar visible and draggable!
+    app.handle_event(
+        InputEvent::Command(AppCommand::QuickOpen),
+        &mut raster,
+        &mut clip,
+        &mut host,
+    );
+    app.render(&mut raster);
+    let list_thumb = app.palette.list_scrollbar_thumb();
+    let list_track = app.palette.list_scrollbar_track();
+    assert!(
+        !list_thumb.is_empty(),
+        "Quick Open results list should show a vertical scrollbar when items overflow"
+    );
+    assert_eq!(app.palette.scroll_row(), 0);
+
+    // Drag the list scrollbar thumb downward: must scroll list without closing or opening a file!
+    let lx = (list_thumb.x + list_thumb.w / 2) as f32;
+    let ly = (list_thumb.y + list_thumb.h / 2) as f32;
+    app.handle_event(
+        InputEvent::MouseDown {
+            x_px: lx,
+            y_px: ly,
+            button: MouseButton::Left,
+            click_count: 1,
+            mods: Modifiers::NONE,
+        },
+        &mut raster,
+        &mut clip,
+        &mut host,
+    );
+    assert!(app.palette.is_open(), "clicking list scrollbar must not close palette");
+    assert!(app.palette.is_dragging_scrollbar());
+    app.handle_event(
+        InputEvent::MouseMove {
+            x_px: lx,
+            y_px: (list_track.bottom() - 4) as f32,
+            mods: Modifiers::NONE,
+        },
+        &mut raster,
+        &mut clip,
+        &mut host,
+    );
+    app.handle_event(
+        InputEvent::MouseUp {
+            x_px: lx,
+            y_px: (list_track.bottom() - 4) as f32,
+            button: MouseButton::Left,
+            mods: Modifiers::NONE,
+        },
+        &mut raster,
+        &mut clip,
+        &mut host,
+    );
+    app.render(&mut raster);
+    assert!(
+        app.palette.scroll_row() > 5,
+        "dragging list scrollbar must scroll the results list and remain scrolled across redraws (got {})",
+        app.palette.scroll_row()
+    );
+
+    // 2. Short file (3 lines): preview scrollbar must stay hidden!
+    app.palette.input.set_text("short.rs".to_string());
+    app.palette.refresh_results(fs.as_ref());
+    app.mark_dirty();
+    app.render(&mut raster);
+    assert!(
+        app.palette.preview_scrollbar_thumb().is_empty(),
+        "short file preview must not draw a scrollbar"
+    );
+    assert!(app.palette.preview_is_fully_loaded());
+
+    // 3. Large file (600 lines, >24 KB): O(1) bounded initial load + scrollbar immediately visible!
+    app.palette.input.set_text("big.rs".to_string());
+    app.palette.refresh_results(fs.as_ref());
+    app.mark_dirty();
+    app.render(&mut raster);
+    assert!(
+        !app.palette.preview_is_fully_loaded(),
+        "initial preview of >16 KB file must remain O(1) bounded until scrolled"
+    );
+    assert!(app.palette.preview_line_count() <= 180);
+    let prev_thumb = app.palette.preview_scrollbar_thumb();
+    let prev_track = app.palette.preview_scrollbar_track();
+    assert!(
+        !prev_thumb.is_empty(),
+        "long file preview must show a vertical scrollbar immediately"
+    );
+
+    // Drag the preview scrollbar thumb to the bottom: promotes lazily to all 600 lines and scrolls past line 500!
+    let px_c = (prev_thumb.x + prev_thumb.w / 2) as f32;
+    let py_c = (prev_thumb.y + prev_thumb.h / 2) as f32;
+    app.handle_event(
+        InputEvent::MouseDown {
+            x_px: px_c,
+            y_px: py_c,
+            button: MouseButton::Left,
+            click_count: 1,
+            mods: Modifiers::NONE,
+        },
+        &mut raster,
+        &mut clip,
+        &mut host,
+    );
+    assert!(app.palette.preview_is_fully_loaded());
+    assert!(
+        app.palette.preview_line_count() >= 600,
+        "promoted preview should contain all 600 lines (got {})",
+        app.palette.preview_line_count()
+    );
+    app.handle_event(
+        InputEvent::MouseMove {
+            x_px: px_c,
+            y_px: (prev_track.bottom() - 2) as f32,
+            mods: Modifiers::NONE,
+        },
+        &mut raster,
+        &mut clip,
+        &mut host,
+    );
+    app.handle_event(
+        InputEvent::MouseUp {
+            x_px: px_c,
+            y_px: (prev_track.bottom() - 2) as f32,
+            button: MouseButton::Left,
+            mods: Modifiers::NONE,
+        },
+        &mut raster,
+        &mut clip,
+        &mut host,
+    );
+    app.render(&mut raster);
+    let (_, _, scroll_at_bottom) = app.palette.preview_info().unwrap();
+    assert!(
+        scroll_at_bottom > 500,
+        "dragging preview scrollbar to bottom should reach end of 600-line file (got line {})",
+        scroll_at_bottom
+    );
+
+    // Click track above thumb -> pages smoothly upward!
+    app.handle_event(
+        InputEvent::MouseDown {
+            x_px: px_c,
+            y_px: (prev_track.y + 4) as f32,
+            button: MouseButton::Left,
+            click_count: 1,
+            mods: Modifiers::NONE,
+        },
+        &mut raster,
+        &mut clip,
+        &mut host,
+    );
+    let (_, _, scroll_after_page) = app.palette.preview_info().unwrap();
+    assert!(
+        scroll_after_page < scroll_at_bottom,
+        "clicking preview scrollbar track above thumb should page up"
+    );
+
+    // 4. Search in Files (`⇧⌘F`) on deep match (line 450): thumb starts in lower half and
+    // scrolling promotes seamlessly without jumping back to line 0!
+    app.handle_event(
+        InputEvent::Command(AppCommand::ProjectSearch),
+        &mut raster,
+        &mut clip,
+        &mut host,
+    );
+    app.palette
+        .input
+        .set_text("unique_deep_preview_marker_450".to_string());
+    app.palette.refresh_results(fs.as_ref());
+    app.mark_dirty();
+    app.render(&mut raster);
+    assert!(!app.palette.preview_is_fully_loaded());
+    let search_thumb = app.palette.preview_scrollbar_thumb();
+    let search_track = app.palette.preview_scrollbar_track();
+    assert!(
+        !search_thumb.is_empty(),
+        "Search in Files preview must also show a vertical scrollbar on long files"
+    );
+    assert!(
+        search_thumb.y > search_track.y + search_track.h / 2,
+        "scrollbar thumb for a match at line 450/600 should start in the lower half of the track"
+    );
+
+    // Scroll preview down 3 lines via wheel/trackpad: promotes smoothly preserving ~line 440!
+    app.handle_event(
+        InputEvent::Scroll {
+            dx_px: 0.0,
+            dy_px: 54.0, // 3 lines
+            x_px: (search_track.x - 40) as f32,
+            y_px: (search_track.y + 40) as f32,
+            mods: Modifiers::NONE,
+        },
+        &mut raster,
+        &mut clip,
+        &mut host,
+    );
+    assert!(app.palette.preview_is_fully_loaded());
+    let (_, target_line, promoted_scroll) = app.palette.preview_info().unwrap();
+    assert_eq!(target_line, 449);
+    assert!(
+        promoted_scroll >= 420 && promoted_scroll <= 460,
+        "promoting Search in Files preview on scroll must preserve visible line around match without jumping (got {})",
+        promoted_scroll
+    );
+}

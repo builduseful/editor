@@ -679,19 +679,21 @@ impl PinsOverlay {
             }
         }
         if max_scroll > 0.0 && list_clip.h > 0 {
-            let thumb_w = px(4.0, scale);
-            let thumb_h = ((list_clip.h as f32 * list_clip.h as f32) / list_h as f32)
-                .max(24.0 * scale)
-                .min(list_clip.h as f32)
-                .round() as i32;
-            let travel = (list_clip.h - thumb_h).max(0);
-            let frac = (self.scroll_y_px / max_scroll).clamp(0.0, 1.0);
-            let ty = list_clip.y + (frac * travel as f32).round() as i32;
-            painter.fill_rounded_rect(
-                PixelRect::new(list_clip.right() - thumb_w, ty, thumb_w, thumb_h),
-                thumb_w as f32 * 0.5,
-                theme.border_control.with_alpha(120),
+            let track = crate::scrollbar::vertical_track_rect(list_clip, scale);
+            let thumb = crate::scrollbar::compute_v_thumb(
+                track,
+                self.scroll_y_px,
+                list_clip.h as f32,
+                list_h as f32,
+                scale,
             );
+            if !thumb.is_empty() {
+                painter.fill_rounded_rect(
+                    thumb,
+                    thumb.w as f32 * 0.5,
+                    theme.border_control.with_alpha(120),
+                );
+            }
         }
         painter.pop_clip();
 

@@ -4442,6 +4442,39 @@ impl EditorApp {
                     self.handle_palette_action(act, rasterizer, clipboard, host);
                     return;
                 }
+                InputEvent::MouseMove { x_px, y_px, .. } => {
+                    if self.palette.handle_mouse_move(x_px, y_px) {
+                        self.mark_dirty();
+                        host.request_redraw();
+                    }
+                    let cursor = if !self.palette.is_dragging_scrollbar()
+                        && self.palette.is_over_input(x_px, y_px)
+                    {
+                        CursorShape::IBeam
+                    } else {
+                        CursorShape::Arrow
+                    };
+                    host.set_cursor(cursor);
+                    return;
+                }
+                InputEvent::MouseUp {
+                    button: MouseButton::Left,
+                    ..
+                } => {
+                    if self.palette.handle_mouse_up() {
+                        self.mark_dirty();
+                        host.request_redraw();
+                    }
+                    return;
+                }
+                InputEvent::FocusChanged(focused) => {
+                    self.window_focused = focused;
+                    if !focused && self.palette.handle_mouse_up() {
+                        self.mark_dirty();
+                        host.request_redraw();
+                    }
+                    return;
+                }
                 InputEvent::Scroll {
                     dy_px, x_px, y_px, ..
                 } => {

@@ -10,6 +10,7 @@ pub mod context_menu;
 pub mod painter;
 pub mod palette;
 pub mod pins;
+pub mod scrollbar;
 pub mod shortcuts;
 pub mod sidebar;
 pub mod tab_strip;
@@ -29,6 +30,10 @@ pub use palette::{
     PaletteOpenTarget,
 };
 pub use pins::{PinEntry, PinsAction, PinsOverlay};
+pub use scrollbar::{
+    compute_v_thumb, vertical_track_rect, OverlayScrollbarHit, VerticalOverlayScrollbar,
+    V_SCROLLBAR_TRACK_PT,
+};
 pub use shortcuts::{ShortcutDisplayItem, ShortcutsAction, ShortcutsOverlay};
 pub use sidebar::{
     Sidebar, SidebarAction, SidebarBadge, SidebarContextAction, SidebarHit, SidebarPromptAction,

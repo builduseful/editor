@@ -4,6 +4,12 @@ All notable user-facing changes to `editor` are documented here.
 The workspace version in `Cargo.toml` (`[workspace.package] version`) is the
 single source of truth for `editor`, `editor-gui`, `Editor.app`, and GitHub Releases.
 
+## [0.5.1] - 2026-11-29
+
+### Fixed
+- **Quick Open, Search in Files & Command Palette scrollbars:** added a shared quiet vertical overlay scrollbar (`VerticalOverlayScrollbar`) with hover highlight, smooth thumb dragging, and track page-clicking to both the results list (across `⌘P`, `⇧⌘F`, and `⇧⌘P`) and the live syntax-highlighted file preview pane (`⌘P` and `⇧⌘F`), hidden whenever content fits.
+- **Full-file preview scrolling for longer files:** kept initial file selection O(1)-fast (`16 KB` window with proportional scrollbar sizing and on-demand visible-line syntax lexing) while lazily promoting files up to `2 MB` to full-file scrolling the first time you scroll or drag the preview scrollbar—preserving the visible line around Search in Files matches with zero jump, and displaying a quiet `Excerpt (size)` indicator for >`2 MB` files.
+
 ## [0.5.0] - 2026-11-29
 
 ### Added
