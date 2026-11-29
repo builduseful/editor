@@ -8138,3 +8138,53 @@ fn shift_scroll_pans_code_block_in_inactive_split_pane() {
     assert_ne!(before, snapshot(&app), "the inactive pane's code block should have panned");
     assert_ne!(app.active_id, first_pane, "scrolling must not steal focus");
 }
+
+/// Enter on an empty nested list item steps out to the parent list (its next item), then a
+/// second Enter ends the list; nested quotes step out one level at a time. Each step is one undo.
+#[test]
+fn markdown_enter_steps_out_of_nested_lists_and_quotes() {
+    use editor_app::OpenMode;
+    use std::path::Path;
+
+    let fs = Arc::new(MemoryFileSystem::new());
+    fs.add_file("/ws/list.md", b"1. one\n   - child\n\n> > quote\n".to_vec());
+    let mut app = EditorApp::new(fs.clone(), 900, 600, 2.0);
+    let mut raster = BuiltinBitmapRasterizer;
+    let mut clip = MemoryClipboard::new();
+    let mut host = HeadlessHost::new();
+    app.open_file_with_mode(Path::new("/ws/list.md"), OpenMode::Keep, &mut host).unwrap();
+    app.render(&mut raster);
+    let mut send = |app: &mut EditorApp, ev: InputEvent| {
+        app.handle_event(ev, &mut raster, &mut clip, &mut host);
+        app.render(&mut raster);
+    };
+    let enter = || InputEvent::KeyDown { key: Key::Enter, mods: Modifiers::NONE, text: None };
+    let caret_line = |app: &mut EditorApp| {
+        let (l, c) = app.doc.byte_to_line_col(app.caret);
+        (app.doc.line_content(l).unwrap(), c)
+    };
+
+    // End of "   - child": continue the nested list, then step out, then end the list.
+    app.caret = app.doc.line_byte_range(1).unwrap().1;
+    app.anchor = app.caret;
+    send(&mut app, enter());
+    assert_eq!(caret_line(&mut app), ("   - ".to_string(), 5));
+    send(&mut app, enter());
+    assert_eq!(caret_line(&mut app), ("2. ".to_string(), 3), "steps out to the parent's next item");
+    send(&mut app, enter());
+    assert_eq!(caret_line(&mut app), (String::new(), 0), "a top-level empty item ends the list");
+    send(&mut app, InputEvent::Command(AppCommand::Undo));
+    assert_eq!(app.doc.line_content(2).as_deref(), Some("2. "), "each step undoes on its own");
+
+    // Nested quote: continue, then drop one level, then end the quote.
+    let quote = app.doc.editable_line_count() - 2;
+    assert_eq!(app.doc.line_content(quote).as_deref(), Some("> > quote"));
+    app.caret = app.doc.line_byte_range(quote).unwrap().1;
+    app.anchor = app.caret;
+    send(&mut app, enter());
+    assert_eq!(caret_line(&mut app), ("> > ".to_string(), 4));
+    send(&mut app, enter());
+    assert_eq!(caret_line(&mut app), ("> ".to_string(), 2));
+    send(&mut app, enter());
+    assert_eq!(caret_line(&mut app), (String::new(), 0));
+}

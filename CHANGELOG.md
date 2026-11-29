@@ -4,6 +4,11 @@ All notable user-facing changes to `editor` are documented here.
 The workspace version in `Cargo.toml` (`[workspace.package] version`) is the
 single source of truth for `editor`, `editor-gui`, `Editor.app`, and GitHub Releases.
 
+## [0.6.3] - 2026-11-29
+
+### Changed
+- **`Enter` on an empty nested list item steps out a level** instead of erasing the line: it becomes the parent list's next item (same bullet, the next number, or a fresh `- [ ] ` task), and a second `Enter` on the top-level item ends the list. Empty nested quotes step out one `>` at a time. Each step undoes on its own.
+
 ## [0.6.2] - 2026-11-29
 
 ### Fixed

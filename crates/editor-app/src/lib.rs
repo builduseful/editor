@@ -18,7 +18,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use editor_core::{
-    detect_table_at, extract_code_block_body, is_in_markdown_code_fence, markdown_smart_enter,
+    detect_table_at, extract_code_block_body, markdown_enter_at,
     markdown_toggle_checkbox, next_grapheme_boundary, next_word_boundary, parse_table_cells,
     prev_grapheme_boundary, prev_word_boundary, table_cell_index_at, table_insert_column,
     table_insert_row, table_key_action, word_range_at, Document, IdentityCheck, Language,
@@ -9688,37 +9688,23 @@ impl EditorApp {
                     .map(|(a, b)| (a, b - a))
                     .unwrap_or((self.caret, 0));
                 let (line, col) = self.doc.byte_to_line_col(start);
-                // Fenced-code-aware smart Markdown Enter (continues lists/tasks/blockquotes outside
-                // code fences, clears empty prefixes cleanly, preserves code auto-indent inside fences).
+                // Smart Markdown Enter: continues lists, tasks and quotes; an empty item steps out
+                // a level (or ends the list); fenced code keeps code auto-indent.
                 if removed == 0 && self.doc.language().id() == "markdown" {
-                    let in_fence = is_in_markdown_code_fence(self.doc.line_syntax_start_state(line));
-                    let line_str = self.doc.line_content(line).unwrap_or_default();
-                    if let Some(md_enter) = markdown_smart_enter(&line_str, col, in_fence) {
-                        match md_enter {
-                            MdSmartEnter::ClearPrefix {
-                                replace_start,
-                                replace_end,
-                            } => {
-                                let (ls, _, _) = self.doc.line_byte_range(line).unwrap_or((0, 0, 0));
-                                let rs = ls + replace_start as u64;
-                                let rlen = (replace_end - replace_start) as u64;
-                                if let Ok(pos) = self.doc.edit(rs, rlen, "", self.now_ms, false) {
-                                    self.caret = pos;
-                                    self.anchor = pos;
-                                    self.after_document_mutated(rasterizer, host);
-                                }
-                                return;
+                    if let Some(md_enter) = markdown_enter_at(&mut self.doc, line, col) {
+                        let (at, len, text) = match md_enter {
+                            MdSmartEnter::ReplaceLine(text) => {
+                                let (ls, le, _) = self.doc.line_byte_range(line).unwrap_or((0, 0, 0));
+                                (ls, le - ls, text)
                             }
-                            MdSmartEnter::Continue(prefix) => {
-                                let ins = format!("\n{prefix}");
-                                if let Ok(pos) = self.doc.edit(start, 0, &ins, self.now_ms, false) {
-                                    self.caret = pos;
-                                    self.anchor = pos;
-                                    self.after_document_mutated(rasterizer, host);
-                                }
-                                return;
-                            }
+                            MdSmartEnter::Continue(prefix) => (start, 0, format!("\n{prefix}")),
+                        };
+                        if let Ok(pos) = self.doc.edit(at, len, &text, self.now_ms, false) {
+                            self.caret = pos;
+                            self.anchor = pos;
+                            self.after_document_mutated(rasterizer, host);
                         }
+                        return;
                     }
                 }
                 let (end_line, end_col) = if removed > 0 {

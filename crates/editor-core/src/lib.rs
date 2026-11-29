@@ -34,7 +34,7 @@ pub use grapheme::{
 };
 pub use markdown::{
     classify_markdown_line, detect_code_block_at, detect_frontmatter, detect_table_at,
-    extract_code_block_body, is_in_markdown_code_fence, markdown_smart_enter,
+    extract_code_block_body, is_in_markdown_code_fence, markdown_enter_at, markdown_smart_enter,
     markdown_toggle_checkbox, parse_inline_spans, parse_table_cells, parse_table_separator,
     table_cell_caret_col, table_cell_index_at, table_insert_column, table_insert_row,
     table_key_action, table_vertical_cell, MdBlockKind, MdCalloutKind, MdCodeBlockInfo, MdEdit,

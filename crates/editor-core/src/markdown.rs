@@ -200,11 +200,9 @@ pub struct MdFrontmatterInfo {
 pub enum MdSmartEnter {
     /// Insert `\n` followed by this prefix at the caret.
     Continue(String),
-    /// Clear an empty list/task/quote prefix on the current line (`[replace_start..replace_end)` -> `""`).
-    ClearPrefix {
-        replace_start: usize,
-        replace_end: usize,
-    },
+    /// Replace the whole current line with this text and put the caret at its end: `""` ends
+    /// an empty top-level list or quote; a shallower prefix steps out of a nested one.
+    ReplaceLine(String),
 }
 
 fn leading_indent(line: &str) -> (usize, usize) {
@@ -1206,10 +1204,7 @@ pub fn markdown_smart_enter(
                 return None;
             }
             if line[prefix_end..].trim().is_empty() && col >= prefix_end {
-                return Some(MdSmartEnter::ClearPrefix {
-                    replace_start: 0,
-                    replace_end: line.len(),
-                });
+                return Some(MdSmartEnter::ReplaceLine(String::new()));
             }
             let (indent_bytes, _) = leading_indent(line);
             let bullet = line.as_bytes()[indent_bytes] as char;
@@ -1221,10 +1216,7 @@ pub fn markdown_smart_enter(
                 return None;
             }
             if line[prefix_end..].trim().is_empty() && col >= prefix_end {
-                return Some(MdSmartEnter::ClearPrefix {
-                    replace_start: 0,
-                    replace_end: line.len(),
-                });
+                return Some(MdSmartEnter::ReplaceLine(String::new()));
             }
             Some(MdSmartEnter::Continue(line[..prefix_end].to_string()))
         }
@@ -1238,10 +1230,7 @@ pub fn markdown_smart_enter(
                 return None;
             }
             if line[prefix_end..].trim().is_empty() && col >= prefix_end {
-                return Some(MdSmartEnter::ClearPrefix {
-                    replace_start: 0,
-                    replace_end: line.len(),
-                });
+                return Some(MdSmartEnter::ReplaceLine(String::new()));
             }
             let num_str = &line[number_start..number_end.saturating_sub(1)];
             let next_num = num_str.parse::<u64>().unwrap_or(1).saturating_add(1);
@@ -1249,23 +1238,87 @@ pub fn markdown_smart_enter(
             Some(MdSmartEnter::Continue(prefix))
         }
         MdBlockKind::Blockquote {
+            depth,
             prefix_end,
             callout_header,
-            ..
         } => {
             if col < prefix_end {
                 return None;
             }
             if callout_header.is_none() && line[prefix_end..].trim().is_empty() {
-                return Some(MdSmartEnter::ClearPrefix {
-                    replace_start: 0,
-                    replace_end: line.len(),
-                });
+                // Step out one quote level (`> > ` -> `> `), ending the quote from the outermost.
+                let (indent_bytes, _) = leading_indent(line);
+                let outer = "> ".repeat(depth.saturating_sub(1) as usize);
+                let text = if outer.is_empty() { outer } else { format!("{}{outer}", &line[..indent_bytes]) };
+                return Some(MdSmartEnter::ReplaceLine(text));
             }
             Some(MdSmartEnter::Continue(line[..prefix_end].to_string()))
         }
         _ => None,
     }
+}
+
+/// Smart `Enter` at `(line_idx, col_bytes)` of `doc`: [`markdown_smart_enter`] plus the context
+/// one line cannot give — inside fenced code it defers to code auto-indent, and an empty *nested*
+/// list item steps out to its parent list, becoming that list's next item (same marker, next
+/// number, `- [ ] ` for tasks) instead of erasing the line.
+pub fn markdown_enter_at(doc: &mut Document, line_idx: usize, col_bytes: usize) -> Option<MdSmartEnter> {
+    let in_fence = is_in_markdown_code_fence(doc.line_syntax_start_state(line_idx));
+    let line = doc.line_content(line_idx)?;
+    let action = markdown_smart_enter(&line, col_bytes, in_fence)?;
+    if !matches!(&action, MdSmartEnter::ReplaceLine(t) if t.is_empty()) {
+        return Some(action);
+    }
+    let Some(indent) = list_item_indent(&line) else {
+        return Some(action);
+    };
+    if indent == 0 {
+        return Some(action);
+    }
+    let Some(parent) = parent_list_item(doc, line_idx, indent) else {
+        return Some(action);
+    };
+    let next = match markdown_smart_enter(&parent, parent.len(), false) {
+        Some(MdSmartEnter::Continue(prefix)) => prefix,
+        // The parent is itself an empty item: its whole line is its prefix.
+        _ => parent,
+    };
+    Some(MdSmartEnter::ReplaceLine(next))
+}
+
+/// Indent columns of a list item line (bullet, task or ordered), or `None` for any other line.
+fn list_item_indent(line: &str) -> Option<usize> {
+    match classify_markdown_line(line, LexState::NORMAL) {
+        MdBlockKind::BulletList { indent_cols, .. }
+        | MdBlockKind::TaskList { indent_cols, .. }
+        | MdBlockKind::OrderedList { indent_cols, .. } => Some(indent_cols),
+        _ => None,
+    }
+}
+
+/// Text of the nearest list item above `line_idx` indented less than `indent` columns, scanning
+/// across sibling items, deeper items, blank lines and indented continuation text; any other
+/// unindented line (or a code fence) ends the list.
+fn parent_list_item(doc: &mut Document, line_idx: usize, indent: usize) -> Option<String> {
+    const MAX_PARENT_SCAN_LINES: usize = 512;
+    let mut l = line_idx;
+    while l > line_idx.saturating_sub(MAX_PARENT_SCAN_LINES) {
+        l -= 1;
+        if is_in_markdown_code_fence(doc.line_syntax_start_state(l)) {
+            return None;
+        }
+        let text = doc.line_content(l)?;
+        if text.trim().is_empty() {
+            continue;
+        }
+        match list_item_indent(&text) {
+            Some(i) if i < indent => return Some(text),
+            Some(_) => {}
+            None if leading_indent(&text).1 > 0 => {}
+            None => return None,
+        }
+    }
+    None
 }
 
 #[cfg(test)]
@@ -1402,16 +1455,39 @@ mod tests {
         );
         assert_eq!(
             markdown_smart_enter("  - [ ] ", 8, false),
-            Some(MdSmartEnter::ClearPrefix {
-                replace_start: 0,
-                replace_end: 8
-            })
+            Some(MdSmartEnter::ReplaceLine(String::new()))
+        );
+        assert_eq!(
+            markdown_smart_enter("> > ", 4, false),
+            Some(MdSmartEnter::ReplaceLine("> ".to_string()))
+        );
+        assert_eq!(
+            markdown_smart_enter("> ", 2, false),
+            Some(MdSmartEnter::ReplaceLine(String::new()))
         );
         assert_eq!(
             markdown_smart_enter("2. second", 9, false),
             Some(MdSmartEnter::Continue("3. ".to_string()))
         );
         assert_eq!(markdown_smart_enter("- inside code", 13, true), None);
+    }
+
+    #[test]
+    fn enter_on_empty_nested_item_steps_out_to_the_parent_list() {
+        let md = "- top\n  - child\n  - \n1. one\n   1. inner\n   \n   1. \n- [x] task\n    - \n\nPara\n  - orphan\n  - \n- a\n\n  continuation\n  - \n```\n- in code\n  - \n```\n";
+        let mut doc = Document::from_str(md, Some(std::path::PathBuf::from("t.md")));
+        let mut enter = |l: usize| {
+            let len = doc.line_content(l).unwrap().len();
+            markdown_enter_at(&mut doc, l, len)
+        };
+        let replace = |t: &str| Some(MdSmartEnter::ReplaceLine(t.to_string()));
+        assert_eq!(enter(2), replace("- "), "bullet child -> next top-level bullet");
+        assert_eq!(enter(6), replace("2. "), "ordered child -> parent's next number (across a blank)");
+        assert_eq!(enter(8), replace("- [ ] "), "task parent continues as a fresh task");
+        assert_eq!(enter(12), replace(""), "an indented item under a paragraph has no parent: clear");
+        assert_eq!(enter(16), replace("- "), "continuation text does not end the list");
+        assert_eq!(enter(19), None, "inside fenced code Enter is code auto-indent");
+        assert_eq!(enter(0), Some(MdSmartEnter::Continue("- ".to_string())));
     }
 
     #[test]
