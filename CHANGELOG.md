@@ -4,6 +4,18 @@ All notable user-facing changes to `editor` are documented here.
 The workspace version in `Cargo.toml` (`[workspace.package] version`) is the
 single source of truth for `editor`, `editor-gui`, `Editor.app`, and GitHub Releases.
 
+## [0.5.0] - 2026-11-29
+
+### Added
+- **Window size & position persistence:** remembers window bounds, fullscreen state, and display identity across restarts with multi-monitor support and safe clamping/re-centering when an external display is rearranged or unplugged.
+- **Live macOS window smoke test:** added `editor-gui --gui-smoke-test` (and `crates/editor-macos/tests/gui_smoke.rs`) to verify real `NSWindow` + `IOSurface` rendering, live resize, hide/reopen, and window geometry persistence in ~0.2 s with zero Dock bounce or focus steal.
+
+### Changed
+- **Top-left sidebar toggle:** moved the left-docked sidebar toggle button to the top-left corner so opening and minimizing share the exact same pointer target.
+
+### Fixed
+- **Live window resize flicker:** eliminated black flashes during live window resizing on macOS by avoiding premature `IOSurfaceSetPurgeable` on in-use surfaces, synchronizing backing-view redraws through `updateLayer`, and matching the window background color to the active theme surface.
+
 ## [0.4.3] - 2026-11-28
 
 ### Fixed

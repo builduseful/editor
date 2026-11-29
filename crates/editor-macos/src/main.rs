@@ -11,10 +11,12 @@ use std::sync::Arc;
 
 use editor_app::EditorApp;
 use editor_platform::{
-    AppCommand, Clipboard, ConfirmChoice, CursorShape, DirEntry, FileHandle, FileStat, FileSystem,
-    FontMetrics, FontStyle, FsError, FsResult, GlyphFormat, GlyphRasterizer, HeadlessHost,
-    InputEvent, Key, Modifiers, MouseButton, PlatformHost, RasterizedGlyph, StdFileSystem,
-    SystemTheme, ThemePreference,
+    ensure_frame_on_displays, resolve_window_placement, AppCommand, Clipboard, ConfirmChoice,
+    CursorShape, DirEntry, DisplayInfo, FileHandle, FileStat, FileSystem, FontMetrics, FontStyle,
+    FsError, FsResult, GlyphFormat, GlyphRasterizer, HeadlessHost, InputEvent, Key, LogicalRect,
+    Modifiers, MouseButton, PlatformHost, RasterizedGlyph, StdFileSystem, SystemTheme,
+    ThemePreference, WindowGeometry, WindowMode, DEFAULT_WINDOW_SIZE_PT, MIN_WINDOW_SIZE_PT,
+    WINDOW_GEOMETRY_PREF_KEY,
 };
 
 #[repr(C)]
@@ -36,6 +38,33 @@ struct MacRasterGlyph {
     is_color: u32,
     pixels: *mut u8,
     pixels_len: usize,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct MacDisplayInfo {
+    id: u64,
+    x: i32,
+    y: i32,
+    width: u32,
+    height: u32,
+    is_primary: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct MacWindowPlacement {
+    x: i32,
+    y: i32,
+    width: u32,
+    height: u32,
+    mode: u32,
+    display_id: u64,
+    wa_x: i32,
+    wa_y: i32,
+    wa_w: u32,
+    wa_h: u32,
+    has_work_area: u32,
 }
 
 #[repr(C)]
@@ -71,6 +100,16 @@ struct MacCallbacks {
         *mut i32,
         *mut i32,
     ) -> c_int,
+    on_resolve_initial_window:
+        extern "C" fn(*mut c_void, *const MacDisplayInfo, usize, *mut MacWindowPlacement) -> c_int,
+    on_window_geometry_changed: extern "C" fn(*mut c_void, *const MacWindowPlacement),
+    on_recover_window_frame: extern "C" fn(
+        *mut c_void,
+        *const MacWindowPlacement,
+        *const MacDisplayInfo,
+        usize,
+        *mut MacWindowPlacement,
+    ) -> c_int,
 }
 
 extern "C" {
@@ -96,12 +135,14 @@ extern "C" {
     fn mac_set_title(title: *const c_char);
     fn mac_set_cursor(cursor_id: u32);
     fn mac_request_redraw();
+    fn mac_set_window_bg(r: u8, g: u8, b: u8);
     fn mac_close_window();
     fn mac_request_quit();
     fn mac_watch_directory(dir_path: *const c_char);
     fn mac_watch_extra_directory(dir_path: *const c_char);
     fn mac_activate_app();
     fn mac_wake_main_loop();
+    fn mac_run_smoke_test(cb: MacCallbacks) -> c_int;
     fn mac_run_app(cb: MacCallbacks);
 }
 
@@ -285,16 +326,37 @@ impl Clipboard for MacClipboard {
     }
 }
 
-struct MacHost;
+struct MacHost {
+    /// When `Some`, isolates preferences in RAM (`--gui-smoke-test`) so tests never touch `NSUserDefaults`.
+    smoke_prefs: Option<std::cell::RefCell<std::collections::BTreeMap<String, String>>>,
+}
+
+impl MacHost {
+    fn live() -> Self {
+        Self { smoke_prefs: None }
+    }
+
+    fn smoke() -> Self {
+        Self {
+            smoke_prefs: Some(std::cell::RefCell::new(std::collections::BTreeMap::new())),
+        }
+    }
+}
 
 impl PlatformHost for MacHost {
     fn set_title(&mut self, title: &str) {
+        if self.smoke_prefs.is_some() {
+            return;
+        }
         if let Ok(cs) = CString::new(title) {
             unsafe { mac_set_title(cs.as_ptr()) };
         }
     }
 
     fn set_cursor(&mut self, cursor: CursorShape) {
+        if self.smoke_prefs.is_some() {
+            return;
+        }
         let id = match cursor {
             CursorShape::Arrow => 0,
             CursorShape::IBeam => 1,
@@ -307,6 +369,9 @@ impl PlatformHost for MacHost {
     }
 
     fn open_file_dialog(&mut self) -> Option<PathBuf> {
+        if self.smoke_prefs.is_some() {
+            return None;
+        }
         let ptr = unsafe { mac_open_file_dialog(0) };
         if ptr.is_null() {
             return None;
@@ -317,6 +382,9 @@ impl PlatformHost for MacHost {
     }
 
     fn open_folder_dialog(&mut self) -> Option<PathBuf> {
+        if self.smoke_prefs.is_some() {
+            return None;
+        }
         let ptr = unsafe { mac_open_file_dialog(1) };
         if ptr.is_null() {
             return None;
@@ -327,6 +395,9 @@ impl PlatformHost for MacHost {
     }
 
     fn save_file_dialog(&mut self, default_name: Option<&str>) -> Option<PathBuf> {
+        if self.smoke_prefs.is_some() {
+            return None;
+        }
         let cs = default_name.and_then(|n| CString::new(n).ok());
         let ptr = unsafe {
             mac_save_file_dialog(cs.as_ref().map(|c| c.as_ptr()).unwrap_or(std::ptr::null()))
@@ -340,6 +411,9 @@ impl PlatformHost for MacHost {
     }
 
     fn confirm_discard(&mut self, file_name: &str) -> ConfirmChoice {
+        if self.smoke_prefs.is_some() {
+            return ConfirmChoice::Discard;
+        }
         let cs = CString::new(file_name).unwrap_or_else(|_| CString::new("Untitled").unwrap());
         match unsafe { mac_confirm_discard(cs.as_ptr()) } {
             0 => ConfirmChoice::Save,
@@ -363,6 +437,9 @@ impl PlatformHost for MacHost {
     }
 
     fn load_pref(&self, key: &str) -> Option<String> {
+        if let Some(ref map) = self.smoke_prefs {
+            return map.borrow().get(key).cloned();
+        }
         let k = CString::new(key).ok()?;
         let ptr = unsafe { mac_pref_get(k.as_ptr()) };
         if ptr.is_null() {
@@ -374,16 +451,26 @@ impl PlatformHost for MacHost {
     }
 
     fn save_pref(&mut self, key: &str, value: &str) {
+        if let Some(ref map) = self.smoke_prefs {
+            map.borrow_mut().insert(key.to_string(), value.to_string());
+            return;
+        }
         if let (Ok(k), Ok(v)) = (CString::new(key), CString::new(value)) {
             unsafe { mac_pref_set(k.as_ptr(), v.as_ptr()) };
         }
     }
 
     fn state_dir(&self) -> Option<PathBuf> {
+        if self.smoke_prefs.is_some() {
+            return None;
+        }
         editor_platform::default_app_state_dir()
     }
 
     fn watch_directory(&mut self, dir: Option<&Path>) {
+        if self.smoke_prefs.is_some() {
+            return;
+        }
         match dir.and_then(|p| p.to_str()).and_then(|s| CString::new(s).ok()) {
             Some(cs) => unsafe { mac_watch_directory(cs.as_ptr()) },
             None => unsafe { mac_watch_directory(std::ptr::null()) },
@@ -391,6 +478,9 @@ impl PlatformHost for MacHost {
     }
 
     fn watch_extra_directory(&mut self, dir: Option<&Path>) {
+        if self.smoke_prefs.is_some() {
+            return;
+        }
         match dir.and_then(|p| p.to_str()).and_then(|s| CString::new(s).ok()) {
             Some(cs) => unsafe { mac_watch_extra_directory(cs.as_ptr()) },
             None => unsafe { mac_watch_extra_directory(std::ptr::null()) },
@@ -434,6 +524,20 @@ struct Bridge {
     rasterizer: MacGlyphRasterizer,
     clipboard: MacClipboard,
     host: MacHost,
+    explicit_size: Option<(u32, u32)>,
+    last_saved_window_geom: Option<String>,
+    last_window_bg: Option<(u8, u8, u8)>,
+}
+
+impl Bridge {
+    fn sync_window_bg(&mut self) {
+        let c = self.app.active_theme().surface;
+        let rgb = (c.r, c.g, c.b);
+        if self.last_window_bg != Some(rgb) {
+            self.last_window_bg = Some(rgb);
+            unsafe { mac_set_window_bg(c.r, c.g, c.b) };
+        }
+    }
 }
 
 /// Re-entrancy-safe wrapper passed as Objective-C `userdata`.
@@ -648,6 +752,7 @@ extern "C" fn cb_key(
             &mut b.clipboard,
             &mut b.host,
         );
+        b.sync_window_bg();
     });
 }
 
@@ -732,6 +837,7 @@ extern "C" fn cb_theme(ud: *mut c_void, is_dark: u32) {
             &mut b.clipboard,
             &mut b.host,
         );
+        b.sync_window_bg();
     });
 }
 
@@ -819,6 +925,7 @@ extern "C" fn cb_command(ud: *mut c_void, cmd_id: u32) {
                 &mut b.clipboard,
                 &mut b.host,
             );
+            b.sync_window_bg();
         });
     }
 }
@@ -973,6 +1080,136 @@ extern "C" fn cb_render_into(
     })
 }
 
+fn decode_mac_displays(ptr: *const MacDisplayInfo, count: usize) -> Vec<DisplayInfo> {
+    if ptr.is_null() || count == 0 {
+        return Vec::new();
+    }
+    let slice = unsafe { std::slice::from_raw_parts(ptr, count.min(32)) };
+    slice
+        .iter()
+        .map(|d| DisplayInfo {
+            id: d.id,
+            work_area: LogicalRect::new(d.x, d.y, d.width, d.height),
+            is_primary: d.is_primary != 0,
+        })
+        .collect()
+}
+
+fn mode_to_u32(m: WindowMode) -> u32 {
+    match m {
+        WindowMode::Normal => 0,
+        WindowMode::Maximized => 1,
+        WindowMode::Fullscreen => 2,
+    }
+}
+
+fn u32_to_mode(v: u32) -> WindowMode {
+    match v {
+        1 => WindowMode::Maximized,
+        2 => WindowMode::Fullscreen,
+        _ => WindowMode::Normal,
+    }
+}
+
+extern "C" fn cb_resolve_initial_window(
+    ud: *mut c_void,
+    displays_ptr: *const MacDisplayInfo,
+    display_count: usize,
+    out_placement: *mut MacWindowPlacement,
+) -> c_int {
+    if out_placement.is_null() {
+        return 0;
+    }
+    let displays = decode_mac_displays(displays_ptr, display_count);
+    with_bridge(ud, 0, |b| {
+        let (saved, default_size) = if let Some(sz) = b.explicit_size {
+            (None, sz)
+        } else {
+            let loaded = b
+                .host
+                .load_pref(WINDOW_GEOMETRY_PREF_KEY)
+                .and_then(|s| WindowGeometry::decode(&s));
+            (loaded, DEFAULT_WINDOW_SIZE_PT)
+        };
+        let resolved =
+            resolve_window_placement(saved.as_ref(), &displays, default_size, MIN_WINDOW_SIZE_PT);
+        unsafe {
+            *out_placement = MacWindowPlacement {
+                x: resolved.frame.x,
+                y: resolved.frame.y,
+                width: resolved.frame.width,
+                height: resolved.frame.height,
+                mode: mode_to_u32(resolved.mode),
+                display_id: 0,
+                wa_x: 0,
+                wa_y: 0,
+                wa_w: 0,
+                wa_h: 0,
+                has_work_area: 0,
+            };
+        }
+        1
+    })
+}
+
+extern "C" fn cb_window_geometry_changed(ud: *mut c_void, geom_ptr: *const MacWindowPlacement) {
+    if geom_ptr.is_null() {
+        return;
+    }
+    let raw = unsafe { *geom_ptr };
+    if raw.width == 0 || raw.height == 0 {
+        return;
+    }
+    let geom = WindowGeometry {
+        frame: LogicalRect::new(raw.x, raw.y, raw.width, raw.height),
+        display_id: (raw.display_id != 0).then_some(raw.display_id),
+        saved_work_area: (raw.has_work_area != 0 && raw.wa_w > 0 && raw.wa_h > 0)
+            .then_some(LogicalRect::new(raw.wa_x, raw.wa_y, raw.wa_w, raw.wa_h)),
+        mode: u32_to_mode(raw.mode),
+    };
+    let encoded = geom.encode();
+    with_bridge(ud, (), |b| {
+        if b.last_saved_window_geom.as_deref() != Some(encoded.as_str()) {
+            b.host.save_pref(WINDOW_GEOMETRY_PREF_KEY, &encoded);
+            b.last_saved_window_geom = Some(encoded);
+        }
+    });
+}
+
+extern "C" fn cb_recover_window_frame(
+    _ud: *mut c_void,
+    current_ptr: *const MacWindowPlacement,
+    displays_ptr: *const MacDisplayInfo,
+    display_count: usize,
+    out_fixed: *mut MacWindowPlacement,
+) -> c_int {
+    if current_ptr.is_null() || out_fixed.is_null() {
+        return 0;
+    }
+    let cur = unsafe { *current_ptr };
+    let displays = decode_mac_displays(displays_ptr, display_count);
+    let current_rect = LogicalRect::new(cur.x, cur.y, cur.width, cur.height);
+    let Some(fixed) = ensure_frame_on_displays(current_rect, &displays, MIN_WINDOW_SIZE_PT) else {
+        return 0;
+    };
+    unsafe {
+        *out_fixed = MacWindowPlacement {
+            x: fixed.x,
+            y: fixed.y,
+            width: fixed.width,
+            height: fixed.height,
+            mode: cur.mode,
+            display_id: 0,
+            wa_x: 0,
+            wa_y: 0,
+            wa_w: 0,
+            wa_h: 0,
+            has_work_area: 0,
+        };
+    }
+    1
+}
+
 // ============================================================================
 // Entrypoint (Live Window OR Headless CoreText PNG Snapshot)
 // ============================================================================
@@ -996,10 +1233,12 @@ fn main() {
         );
         return;
     }
+    let mut gui_smoke_test = false;
     let mut snapshot_path: Option<PathBuf> = None;
     let mut theme_override: Option<ThemePreference> = None;
     let mut syntax_style_override: Option<editor_render::SyntaxStylePreference> = None;
-    let mut size: (u32, u32) = (1120, 740);
+    let mut size: (u32, u32) = DEFAULT_WINDOW_SIZE_PT;
+    let mut size_explicit = false;
     let mut scale: f32 = 2.0;
     let mut sidebar_root: Option<PathBuf> = None;
     let mut wrap = false;
@@ -1023,6 +1262,10 @@ fn main() {
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
+            "--gui-smoke-test" => {
+                gui_smoke_test = true;
+                i += 1;
+            }
             "--snapshot" if i + 1 < args.len() => {
                 snapshot_path = Some(PathBuf::from(&args[i + 1]));
                 i += 2;
@@ -1042,6 +1285,7 @@ fn main() {
             "--size" if i + 1 < args.len() => {
                 if let Some(sz) = parse_size(&args[i + 1]) {
                     size = sz;
+                    size_explicit = true;
                 }
                 i += 2;
             }
@@ -1293,6 +1537,64 @@ fn main() {
         return;
     }
 
+    if gui_smoke_test {
+        let mem_fs = Arc::new(editor_platform::MemoryFileSystem::new());
+        mem_fs.add_file(
+            "/smoke/main.rs",
+            b"fn main() {\n    let msg = \"hello macos\";\n    println!(\"{msg}\");\n}\n".to_vec(),
+        );
+        let mut bridge = Bridge {
+            app: EditorApp::new_zero_copy(mem_fs, 1600, 1000, 2.0),
+            rasterizer: MacGlyphRasterizer,
+            clipboard: MacClipboard,
+            host: MacHost::smoke(),
+            explicit_size: Some((800, 520)),
+            last_saved_window_geom: None,
+            last_window_bg: None,
+        };
+        bridge.app.open_folder(Path::new("/smoke"), &mut bridge.host);
+        let _ = bridge.app.open_file(Path::new("/smoke/main.rs"), &mut bridge.host);
+        let bridge_cell = Box::new(BridgeCell {
+            inner: std::cell::RefCell::new(bridge),
+            ipc: std::cell::RefCell::new(None),
+        });
+        let ud = (&*bridge_cell as *const BridgeCell) as *mut c_void;
+        let cbs = MacCallbacks {
+            userdata: ud,
+            on_resize: cb_resize,
+            on_key: cb_key,
+            on_mouse: cb_mouse,
+            on_scroll: cb_scroll,
+            on_focus: cb_focus,
+            on_theme: cb_theme,
+            on_open_path: cb_open_path,
+            on_fs_changed: cb_fs_changed,
+            on_drag: cb_drag,
+            on_command: cb_command,
+            on_will_terminate: cb_will_terminate,
+            on_tick: cb_tick,
+            on_needs_render: cb_needs_render,
+            on_render_into: cb_render_into,
+            on_resolve_initial_window: cb_resolve_initial_window,
+            on_window_geometry_changed: cb_window_geometry_changed,
+            on_recover_window_frame: cb_recover_window_frame,
+        };
+        let rc = unsafe { mac_run_smoke_test(cbs) };
+        if rc != 0 {
+            std::process::exit(rc);
+        }
+        let saved = bridge_cell
+            .inner
+            .borrow()
+            .host
+            .load_pref(WINDOW_GEOMETRY_PREF_KEY);
+        if saved.as_deref().and_then(WindowGeometry::decode).is_none() {
+            eprintln!("[gui-smoke] expected valid persisted WindowGeometry, got: {saved:?}");
+            std::process::exit(1);
+        }
+        return;
+    }
+
     // Bind per-user 0600 local IPC socket so `editor open` / `editor close` / `editor quit` work.
     let ipc = editor_platform::ipc::IpcServer::bind(
         editor_platform::ipc::default_socket_path(),
@@ -1305,7 +1607,10 @@ fn main() {
         app: EditorApp::new_zero_copy(fs, size.0 * 2, size.1 * 2, 2.0),
         rasterizer: MacGlyphRasterizer,
         clipboard: MacClipboard,
-        host: MacHost,
+        host: MacHost::live(),
+        explicit_size: size_explicit.then_some(size),
+        last_saved_window_geom: None,
+        last_window_bg: None,
     };
     // Use our 100% custom-drawn Build Useful confirmation modal instead of native NSAlert.
     bridge.app.use_in_app_modal = true;
@@ -1352,6 +1657,9 @@ fn main() {
         on_tick: cb_tick,
         on_needs_render: cb_needs_render,
         on_render_into: cb_render_into,
+        on_resolve_initial_window: cb_resolve_initial_window,
+        on_window_geometry_changed: cb_window_geometry_changed,
+        on_recover_window_frame: cb_recover_window_frame,
     };
 
     unsafe { mac_run_app(cbs) };

@@ -94,8 +94,8 @@ reference, not a component library.
   ZWJ chains, keycaps). `ImeComposition` and `A11yNode` seams keep future IME and
   accessibility integration clean.
 - **Build, test, bundle, and benchmark commands**:
-  - `cargo test --workspace` — run all unit, property/oracle, render, app, and CLI
-    tests (must compile with zero warnings).
+  - `cargo test --workspace` — run all unit, property/oracle, render, app, CLI,
+    and live macOS window (`--gui-smoke-test`) tests (must compile with zero warnings).
   - `cargo build --release --workspace --bins` — build `target/release/editor`
     (CLI) and `target/release/editor-gui` (GUI).
   - `./target/release/bundle-app` — render the Build Useful `.icns` icon in pure

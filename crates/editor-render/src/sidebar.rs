@@ -1250,16 +1250,24 @@ impl Sidebar {
         let btn_w = px(24.0, scale);
         let btn_h = (self.header_height_px - hairline - px(6.0, scale)).max(12);
         let btn_y = header_rect.y + ((self.header_height_px - hairline) - btn_h) / 2;
-        let pad_r = px(4.0, scale);
-        let min_x = header_rect.right() - pad_r - btn_w;
+        let pad_edge = px(4.0, scale);
+        let (min_x, crumb_clip) = match self.side {
+            // Docked on the outer edge so the toggle button stays in the exact same pixel position
+            // when open vs minimized in the TabStrip (zero mouse travel to toggle!).
+            SidebarSide::Left => {
+                let x = header_rect.x + pad_edge;
+                let cx = x + btn_w - px(2.0, scale);
+                let cw = (header_rect.right() - px(4.0, scale) - cx).max(0);
+                (x, PixelRect::new(cx, header_rect.y, cw, header_rect.h - hairline))
+            }
+            SidebarSide::Right => {
+                let x = header_rect.right() - pad_edge - btn_w;
+                let cw = (x - px(4.0, scale) - header_rect.x).max(0);
+                (x, PixelRect::new(header_rect.x, header_rect.y, cw, header_rect.h - hairline))
+            }
+        };
         self.minimize_rect = PixelRect::new(min_x, btn_y, btn_w, btn_h);
 
-        let crumb_clip = PixelRect::new(
-            header_rect.x,
-            header_rect.y,
-            (min_x - px(4.0, scale) - header_rect.x).max(0),
-            header_rect.h - hairline,
-        );
         painter.push_clip(crumb_clip);
         self.draw_breadcrumbs(painter, crumb_clip, theme, atlas, rasterizer);
         painter.pop_clip();

@@ -367,6 +367,29 @@ int mac_reveal_in_finder(const char* path) {
 // ============================================================================
 
 typedef struct {
+    uint64_t id;
+    int32_t x;
+    int32_t y;
+    uint32_t width;
+    uint32_t height;
+    uint32_t is_primary;
+} MacDisplayInfo;
+
+typedef struct {
+    int32_t x;
+    int32_t y;
+    uint32_t width;
+    uint32_t height;
+    uint32_t mode; // 0 = Normal, 1 = Maximized, 2 = Fullscreen
+    uint64_t display_id;
+    int32_t wa_x;
+    int32_t wa_y;
+    uint32_t wa_w;
+    uint32_t wa_h;
+    uint32_t has_work_area;
+} MacWindowPlacement;
+
+typedef struct {
     void* userdata;
     void (*on_resize)(void* ud, uint32_t w, uint32_t h, float scale);
     void (*on_key)(void* ud, uint16_t keycode, uint32_t mods,
@@ -389,6 +412,13 @@ typedef struct {
                           size_t stride_u32, float scale, int force_full,
                           int32_t extra_x, int32_t extra_y, int32_t extra_w, int32_t extra_h,
                           int32_t* out_x, int32_t* out_y, int32_t* out_w, int32_t* out_h);
+    // Cross-platform window geometry persistence & multi-monitor recovery (resolved in Rust).
+    int (*on_resolve_initial_window)(void* ud, const MacDisplayInfo* displays, size_t count,
+                                     MacWindowPlacement* out_placement);
+    void (*on_window_geometry_changed)(void* ud, const MacWindowPlacement* geom);
+    int (*on_recover_window_frame)(void* ud, const MacWindowPlacement* current,
+                                   const MacDisplayInfo* displays, size_t count,
+                                   MacWindowPlacement* out_fixed);
 } MacCallbacks;
 
 static uint32_t encode_mods(NSEventModifierFlags f) {
@@ -448,11 +478,15 @@ static void rect_union_into(int32_t* dx, int32_t* dy, int32_t* dw, int32_t* dh,
     *dh = y1 - y0;
 }
 
-static void purge_and_release_surface(IOSurfaceRef surf) {
+static void safe_release_surface(IOSurfaceRef surf) {
     if (!surf) return;
-    // Immediately reclaim physical pages from macOS `phys_footprint` ledger even if
-    // WindowServer still transiently holds a Mach port reference.
-    IOSurfaceSetPurgeable(surf, kIOSurfacePurgeableEmpty, NULL);
+    // ONLY mark kIOSurfacePurgeableEmpty when WindowServer is NOT actively scanning out this
+    // surface. Purging an in-use surface zeroes GPU pages mid-composite and causes resize flicker!
+    // When still in use, plain CFRelease lets WindowServer finish its vsync scanout cleanly
+    // before the kernel reclaims the pages automatically.
+    if (!IOSurfaceIsInUse(surf)) {
+        IOSurfaceSetPurgeable(surf, kIOSurfacePurgeableEmpty, NULL);
+    }
     CFRelease(surf);
 }
 
@@ -491,7 +525,7 @@ static void purge_and_release_surface(IOSurfaceRef surf) {
     [NSObject cancelPreviousPerformRequestsWithTarget:self
                                              selector:@selector(reclaimSpareSurfaces)
                                                object:nil];
-    // Detach layer.contents and flush CoreAnimation BEFORE marking surfaces Empty so
+    // Detach layer.contents and flush CoreAnimation BEFORE releasing surfaces so
     // an onscreen layer never references a purged IOSurface and WindowServer drops its retain.
     if (self.layer) {
         [CATransaction begin];
@@ -502,7 +536,7 @@ static void purge_and_release_surface(IOSurfaceRef surf) {
     }
     for (int i = 0; i < MAX_SWAP_SLOTS; i++) {
         if (_slots[i].surface) {
-            purge_and_release_surface(_slots[i].surface);
+            safe_release_surface(_slots[i].surface);
             _slots[i].surface = NULL;
         }
         _slots[i].needs_full = YES;
@@ -618,6 +652,11 @@ static void purge_and_release_surface(IOSurfaceRef surf) {
     [super setFrameSize:newSize];
     [self notifyResize];
     [self scheduleRedraw];
+    if (self.window && self.window.visible) {
+        // Drive AppKit's updateLayer synchronously inside the live-resize CATransaction so
+        // the window frame and matching IOSurface commit together atomically.
+        [self displayIfNeeded];
+    }
 }
 
 - (void)viewDidChangeEffectiveAppearance {
@@ -632,6 +671,9 @@ static void purge_and_release_surface(IOSurfaceRef surf) {
     [super viewDidChangeBackingProperties];
     [self notifyResize];
     [self scheduleRedraw];
+    if (self.window && self.window.visible) {
+        [self displayIfNeeded];
+    }
 }
 
 - (void)notifyResize {
@@ -668,14 +710,14 @@ static void purge_and_release_surface(IOSurfaceRef surf) {
 - (int)acquireBackSlotWidth:(uint32_t)w height:(uint32_t)h deferredOldFront:(IOSurfaceRef*)outOldFront {
     if (outOldFront) *outOldFront = NULL;
     if (_surfW != w || _surfH != h) {
-        // Zero-flicker resize: purge all non-front old surfaces immediately, but defer purging
-        // the currently displayed front surface until the freshly painted surface replaces it.
+        // Zero-flicker resize: retire non-front surfaces safely and keep the currently displayed
+        // front surface attached until the freshly painted surface atomically replaces it.
         for (int i = 0; i < MAX_SWAP_SLOTS; i++) {
             if (_slots[i].surface) {
                 if (i == _frontIdx && outOldFront) {
                     *outOldFront = _slots[i].surface;
                 } else {
-                    purge_and_release_surface(_slots[i].surface);
+                    safe_release_surface(_slots[i].surface);
                 }
                 _slots[i].surface = NULL;
             }
@@ -734,7 +776,7 @@ static void purge_and_release_surface(IOSurfaceRef surf) {
             }
         } else {
             // Release any extra burst slot beyond double-buffering.
-            purge_and_release_surface(_slots[i].surface);
+            safe_release_surface(_slots[i].surface);
             _slots[i].surface = NULL;
             _slots[i].needs_full = YES;
             _slots[i].is_volatile = NO;
@@ -808,15 +850,15 @@ static void purge_and_release_surface(IOSurfaceRef surf) {
         [CATransaction begin];
         [CATransaction setDisableActions:YES];
         self.layer.opaque = YES;
-        self.layer.contentsScale = self.window.backingScaleFactor > 0 ? self.window.backingScaleFactor : 1.0;
+        self.layer.contentsScale = scale > 0.0f ? (CGFloat)scale : 1.0;
         self.layer.contents = (__bridge id)slot->surface;
         [CATransaction commit];
         _frontIdx = slotIdx;
 
-        // Now that layer.contents points to the new resized surface, purge the old front surface.
+        // Release the old front surface safely without stalling CATransaction or purging pages
+        // WindowServer is still scanning out for the outgoing frame.
         if (oldFront) {
-            [CATransaction flush];
-            purge_and_release_surface(oldFront);
+            safe_release_surface(oldFront);
         }
 
         // Schedule idle reclamation 200ms after activity stops (>12 vsyncs, <530ms caret blink).
@@ -994,12 +1036,82 @@ void mac_request_redraw(void) {
     }
 }
 
+void mac_set_window_bg(uint8_t r, uint8_t g, uint8_t b) {
+    @autoreleasepool {
+        NSColor* col = [NSColor colorWithSRGBRed:(CGFloat)r / 255.0
+                                           green:(CGFloat)g / 255.0
+                                            blue:(CGFloat)b / 255.0
+                                           alpha:1.0];
+        if (g_window) {
+            g_window.backgroundColor = col;
+        }
+        if (g_view && g_view.layer) {
+            [CATransaction begin];
+            [CATransaction setDisableActions:YES];
+            g_view.layer.backgroundColor = col.CGColor;
+            [CATransaction commit];
+        }
+    }
+}
+
+static CGFloat primary_screen_height(void) {
+    NSArray<NSScreen*>* screens = [NSScreen screens];
+    if (screens.count > 0) {
+        return screens[0].frame.size.height;
+    }
+    return 0.0;
+}
+
+static uint64_t screen_display_id(NSScreen* screen) {
+    if (!screen) return 0;
+    NSNumber* num = screen.deviceDescription[@"NSScreenNumber"];
+    return num ? (uint64_t)num.unsignedIntValue : 0;
+}
+
+static void appkit_rect_to_logical(NSRect r, CGFloat primaryH,
+                                   int32_t* ox, int32_t* oy, uint32_t* ow, uint32_t* oh) {
+    *ox = (int32_t)llround(r.origin.x);
+    *oy = (int32_t)llround(primaryH - (r.origin.y + r.size.height));
+    *ow = (uint32_t)fmax(1.0, round(r.size.width));
+    *oh = (uint32_t)fmax(1.0, round(r.size.height));
+}
+
+static NSRect logical_to_appkit_rect(int32_t x, int32_t y, uint32_t w, uint32_t h, CGFloat primaryH) {
+    CGFloat originY = primaryH - ((CGFloat)y + (CGFloat)h);
+    return NSMakeRect((CGFloat)x, originY, (CGFloat)w, (CGFloat)h);
+}
+
+static size_t collect_displays(MacDisplayInfo* out, size_t cap) {
+    NSArray<NSScreen*>* screens = [NSScreen screens];
+    if (screens.count == 0 || !out || cap == 0) return 0;
+    CGFloat primaryH = screens[0].frame.size.height;
+    size_t n = screens.count < cap ? screens.count : cap;
+    for (size_t i = 0; i < n; i++) {
+        NSScreen* s = screens[i];
+        MacDisplayInfo info = {0};
+        info.id = screen_display_id(s);
+        appkit_rect_to_logical(s.visibleFrame, primaryH, &info.x, &info.y, &info.width, &info.height);
+        info.is_primary = (i == 0) ? 1u : 0u;
+        out[i] = info;
+    }
+    return n;
+}
+
+static BOOL window_is_fullscreen(NSWindow* win) {
+    return win && ((win.styleMask & NSWindowStyleMaskFullScreen) != 0);
+}
+
 @interface EditorAppDelegate : NSObject <NSApplicationDelegate, NSWindowDelegate>
 @property (nonatomic) MacCallbacks cb;
 @property (nonatomic, strong) NSTimer* timer;
+@property (nonatomic) NSRect lastNormalFrame;
+@property (nonatomic) BOOL hasNormalFrame;
+@property (nonatomic) BOOL smokeMode;
 - (void)startBlinkTimer;
 - (void)stopBlinkTimer;
 - (void)showWindow;
+- (void)persistWindowGeometryNow;
+- (void)recoverWindowFrameIfOffscreen;
 @end
 
 static EditorAppDelegate* g_delegate = nil;
@@ -1129,10 +1241,11 @@ static void mac_ensure_blink_timer(void) {
 void mac_close_window(void) {
     // macOS document-app convention: close/hide window while staying alive in Dock (white dot)
     // with 0.00% idle CPU, zero kernel FS wakeups, and zero retained IOSurface GPU buffers.
-    stop_fs_watcher_stream();
     if (g_delegate) {
+        [g_delegate persistWindowGeometryNow];
         [g_delegate stopBlinkTimer];
     }
+    stop_fs_watcher_stream();
     if (g_window) {
         [g_window orderOut:nil];
     }
@@ -1162,10 +1275,29 @@ void mac_activate_app(void) {
     (void)note;
     [self buildMenus];
 
-    NSRect frame = NSMakeRect(0, 0, 1120, 740);
     NSWindowStyleMask style = NSWindowStyleMaskTitled | NSWindowStyleMaskClosable |
                               NSWindowStyleMaskMiniaturizable | NSWindowStyleMaskResizable;
-    g_window = [[NSWindow alloc] initWithContentRect:frame
+
+    MacDisplayInfo displays[32];
+    size_t displayCount = collect_displays(displays, 32);
+    CGFloat primaryH = primary_screen_height();
+
+    MacWindowPlacement resolved = {0};
+    BOOL hasResolved = NO;
+    if (self.cb.on_resolve_initial_window && self.cb.userdata) {
+        hasResolved = self.cb.on_resolve_initial_window(
+                          self.cb.userdata, displays, displayCount, &resolved) != 0;
+    }
+
+    NSRect outerFrame = NSMakeRect(0, 0, 1120, 740);
+    NSRect contentFrame = outerFrame;
+    if (hasResolved && resolved.width > 0 && resolved.height > 0 && primaryH > 0.0) {
+        outerFrame = logical_to_appkit_rect(
+            resolved.x, resolved.y, resolved.width, resolved.height, primaryH);
+        contentFrame = [NSWindow contentRectForFrameRect:outerFrame styleMask:style];
+    }
+
+    g_window = [[NSWindow alloc] initWithContentRect:contentFrame
                                            styleMask:style
                                              backing:NSBackingStoreBuffered
                                                defer:NO];
@@ -1173,8 +1305,18 @@ void mac_activate_app(void) {
     g_window.title = @"editor";
     g_window.delegate = self;
     g_window.acceptsMouseMovedEvents = YES;
+    g_window.collectionBehavior |= NSWindowCollectionBehaviorFullScreenPrimary;
 
-    g_view = [[EditorSurfaceView alloc] initWithFrame:frame];
+    if (hasResolved && resolved.width > 0 && resolved.height > 0 && primaryH > 0.0) {
+        [g_window setFrame:outerFrame display:NO];
+    } else {
+        [g_window center];
+    }
+    self.lastNormalFrame = g_window.frame;
+    self.hasNormalFrame = YES;
+
+    NSRect viewBounds = NSMakeRect(0, 0, contentFrame.size.width, contentFrame.size.height);
+    g_view = [[EditorSurfaceView alloc] initWithFrame:viewBounds];
     g_view.cb = self.cb;
     g_window.contentView = g_view;
 
@@ -1182,17 +1324,122 @@ void mac_activate_app(void) {
         self.cb.on_theme(self.cb.userdata, detect_is_dark(g_view.effectiveAppearance));
     }
 
-    [g_window center];
     [g_view notifyResize];
     [g_view scheduleRedraw];
     [g_view displayIfNeeded];
+
+    if (self.smokeMode) {
+        [g_window orderBack:nil];
+        return;
+    }
 
     [g_window makeKeyAndOrderFront:nil];
     [g_window makeFirstResponder:g_view];
     [NSApp activateIgnoringOtherApps:YES];
 
+    if (hasResolved && resolved.mode == 2) {
+        [g_window toggleFullScreen:nil];
+    }
+
     [self startBlinkTimer];
     start_fs_watcher_stream_if_needed();
+}
+
+- (MacWindowPlacement)captureCurrentPlacement {
+    MacWindowPlacement out = {0};
+    if (!g_window) return out;
+    CGFloat primaryH = primary_screen_height();
+    BOOL isFS = window_is_fullscreen(g_window);
+    NSRect frame = (isFS && self.hasNormalFrame) ? self.lastNormalFrame : g_window.frame;
+    appkit_rect_to_logical(frame, primaryH, &out.x, &out.y, &out.width, &out.height);
+    out.mode = isFS ? 2u : 0u;
+    NSScreen* scr = g_window.screen ?: [NSScreen mainScreen];
+    if (scr) {
+        out.display_id = screen_display_id(scr);
+        appkit_rect_to_logical(scr.visibleFrame, primaryH, &out.wa_x, &out.wa_y, &out.wa_w, &out.wa_h);
+        out.has_work_area = 1u;
+    }
+    return out;
+}
+
+- (void)persistWindowGeometryNow {
+    [NSObject cancelPreviousPerformRequestsWithTarget:self
+                                             selector:@selector(persistWindowGeometryNow)
+                                               object:nil];
+    if (!g_window || !self.cb.on_window_geometry_changed || !self.cb.userdata) return;
+    if (!window_is_fullscreen(g_window)) {
+        self.lastNormalFrame = g_window.frame;
+        self.hasNormalFrame = YES;
+    }
+    MacWindowPlacement geom = [self captureCurrentPlacement];
+    if (geom.width > 0 && geom.height > 0) {
+        self.cb.on_window_geometry_changed(self.cb.userdata, &geom);
+    }
+}
+
+- (void)schedulePersistWindowGeometry {
+    [NSObject cancelPreviousPerformRequestsWithTarget:self
+                                             selector:@selector(persistWindowGeometryNow)
+                                               object:nil];
+    [self performSelector:@selector(persistWindowGeometryNow) withObject:nil afterDelay:0.25];
+}
+
+- (void)recoverWindowFrameIfOffscreen {
+    if (!g_window || window_is_fullscreen(g_window)) return;
+    if (!self.cb.on_recover_window_frame || !self.cb.userdata) return;
+    MacDisplayInfo displays[32];
+    size_t displayCount = collect_displays(displays, 32);
+    CGFloat primaryH = primary_screen_height();
+    if (displayCount == 0 || primaryH <= 0.0) return;
+    MacWindowPlacement cur = [self captureCurrentPlacement];
+    MacWindowPlacement fixed = {0};
+    if (self.cb.on_recover_window_frame(self.cb.userdata, &cur, displays, displayCount, &fixed)) {
+        NSRect target = logical_to_appkit_rect(fixed.x, fixed.y, fixed.width, fixed.height, primaryH);
+        [g_window setFrame:target display:g_window.visible animate:NO];
+        self.lastNormalFrame = g_window.frame;
+        self.hasNormalFrame = YES;
+        [self persistWindowGeometryNow];
+    }
+}
+
+- (void)windowDidEndLiveResize:(NSNotification*)note {
+    (void)note;
+    [self persistWindowGeometryNow];
+}
+
+- (void)windowDidMove:(NSNotification*)note {
+    (void)note;
+    if (!g_window || g_window.inLiveResize || window_is_fullscreen(g_window)) return;
+    self.lastNormalFrame = g_window.frame;
+    self.hasNormalFrame = YES;
+    [self schedulePersistWindowGeometry];
+}
+
+- (void)windowWillEnterFullScreen:(NSNotification*)note {
+    (void)note;
+    if (g_window && !window_is_fullscreen(g_window)) {
+        self.lastNormalFrame = g_window.frame;
+        self.hasNormalFrame = YES;
+    }
+}
+
+- (void)windowDidEnterFullScreen:(NSNotification*)note {
+    (void)note;
+    [self persistWindowGeometryNow];
+}
+
+- (void)windowDidExitFullScreen:(NSNotification*)note {
+    (void)note;
+    if (g_window) {
+        self.lastNormalFrame = g_window.frame;
+        self.hasNormalFrame = YES;
+    }
+    [self persistWindowGeometryNow];
+}
+
+- (void)applicationDidChangeScreenParameters:(NSNotification*)note {
+    (void)note;
+    [self recoverWindowFrameIfOffscreen];
 }
 
 - (void)startBlinkTimer {
@@ -1234,6 +1481,7 @@ void mac_activate_app(void) {
 - (void)windowDidResignKey:(NSNotification*)note {
     (void)note;
     [self stopBlinkTimer];
+    [self persistWindowGeometryNow];
     if (self.cb.on_focus) self.cb.on_focus(self.cb.userdata, 0);
     if (g_view) [g_view reclaimSpareSurfaces];
 }
@@ -1241,18 +1489,27 @@ void mac_activate_app(void) {
 - (void)showWindow {
     if (!g_window) return;
     if (!g_window.visible) {
-        [g_window makeKeyAndOrderFront:nil];
+        [self recoverWindowFrameIfOffscreen];
+        if (self.smokeMode) {
+            [g_window orderBack:nil];
+        } else {
+            [g_window makeKeyAndOrderFront:nil];
+        }
         if (g_view) {
-            [g_window makeFirstResponder:g_view];
+            if (!self.smokeMode) {
+                [g_window makeFirstResponder:g_view];
+            }
             [g_view notifyResize];
             [g_view scheduleRedraw];
+            [g_view displayIfNeeded];
         }
+        if (self.smokeMode) return;
         [self startBlinkTimer];
         start_fs_watcher_stream_if_needed();
         if (self.cb.on_fs_changed) {
             self.cb.on_fs_changed(self.cb.userdata, NULL, 0);
         }
-    } else {
+    } else if (!self.smokeMode) {
         [g_window makeKeyAndOrderFront:nil];
     }
 }
@@ -1300,6 +1557,7 @@ void mac_activate_app(void) {
 
 - (void)applicationWillTerminate:(NSNotification*)note {
     (void)note;
+    [self persistWindowGeometryNow];
     stop_fs_watcher_stream();
     [self stopBlinkTimer];
     if (self.cb.on_will_terminate && self.cb.userdata) {
@@ -1517,6 +1775,145 @@ void mac_wake_main_loop(void) {
     });
 }
 
+static int verify_view_surface(EditorSurfaceView* view, const char* phase) {
+    if (!view || !view.layer) {
+        fprintf(stderr, "[gui-smoke] %s: missing view or backing CALayer\n", phase);
+        return 0;
+    }
+    CALayer* layer = view.layer;
+    if (!layer.isOpaque) {
+        fprintf(stderr, "[gui-smoke] %s: backing layer is not opaque\n", phase);
+        return 0;
+    }
+    if (layer.geometryFlipped != view.isFlipped) {
+        fprintf(stderr, "[gui-smoke] %s: layer.geometryFlipped (%d) != view.isFlipped (%d)\n",
+                phase, (int)layer.geometryFlipped, (int)view.isFlipped);
+        return 0;
+    }
+    NSSize vb = view.bounds.size;
+    CGSize lb = layer.bounds.size;
+    if (vb.width < 100.0 || vb.height < 100.0 ||
+        fabs(lb.width - vb.width) > 1.0 || fabs(lb.height - vb.height) > 1.0) {
+        fprintf(stderr, "[gui-smoke] %s: layer bounds (%.1fx%.1f) mismatch view bounds (%.1fx%.1f)\n",
+                phase, lb.width, lb.height, vb.width, vb.height);
+        return 0;
+    }
+    if (!layer.contents) {
+        fprintf(stderr, "[gui-smoke] %s: layer.contents is nil (blank window!)\n", phase);
+        return 0;
+    }
+    CFTypeRef ref = (__bridge CFTypeRef)layer.contents;
+    if (CFGetTypeID(ref) != IOSurfaceGetTypeID()) {
+        fprintf(stderr, "[gui-smoke] %s: layer.contents is not an IOSurface\n", phase);
+        return 0;
+    }
+    IOSurfaceRef surf = (IOSurfaceRef)ref;
+    CGFloat scale = view.window.backingScaleFactor > 0 ? view.window.backingScaleFactor : 1.0;
+    size_t expW = (size_t)fmax(1.0, round(vb.width * scale));
+    size_t expH = (size_t)fmax(1.0, round(vb.height * scale));
+    size_t gotW = IOSurfaceGetWidth(surf);
+    size_t gotH = IOSurfaceGetHeight(surf);
+    if (gotW != expW || gotH != expH) {
+        fprintf(stderr, "[gui-smoke] %s: IOSurface %zux%zu != expected %zux%zu\n",
+                phase, gotW, gotH, expW, expH);
+        return 0;
+    }
+    if (IOSurfaceLock(surf, kIOSurfaceLockReadOnly, NULL) != kIOReturnSuccess) {
+        fprintf(stderr, "[gui-smoke] %s: IOSurfaceLock(ReadOnly) failed\n", phase);
+        return 0;
+    }
+    const uint32_t* px = (const uint32_t*)IOSurfaceGetBaseAddress(surf);
+    size_t stride = IOSurfaceGetBytesPerRow(surf) / 4;
+    uint32_t seen[8] = {0};
+    int distinct = 0;
+    int opaqueSamples = 0;
+    if (px && stride >= gotW) {
+        for (int gy = 0; gy < 24; gy++) {
+            size_t y = ((size_t)gy * gotH) / 24;
+            for (int gx = 0; gx < 24; gx++) {
+                size_t x = ((size_t)gx * gotW) / 24;
+                uint32_t v = px[y * stride + x];
+                if ((v >> 24) == 0xFFu) opaqueSamples++;
+                int found = 0;
+                for (int k = 0; k < distinct; k++) {
+                    if (seen[k] == v) { found = 1; break; }
+                }
+                if (!found && distinct < 8) {
+                    seen[distinct++] = v;
+                }
+            }
+        }
+    }
+    IOSurfaceUnlock(surf, kIOSurfaceLockReadOnly, NULL);
+    if (opaqueSamples == 0 || distinct < 3) {
+        fprintf(stderr, "[gui-smoke] %s: IOSurface appears blank (opaque=%d distinct=%d)\n",
+                phase, opaqueSamples, distinct);
+        return 0;
+    }
+    return 1;
+}
+
+int mac_run_smoke_test(MacCallbacks cb) {
+    @autoreleasepool {
+        [NSApplication sharedApplication];
+        [NSApp setActivationPolicy:NSApplicationActivationPolicyProhibited];
+        EditorAppDelegate* del = [[EditorAppDelegate alloc] init];
+        del.cb = cb;
+        del.smokeMode = YES;
+        g_delegate = del;
+        [NSApp setDelegate:del];
+        [del applicationDidFinishLaunching:nil];
+        [[NSRunLoop mainRunLoop] runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.01]];
+
+        int ok = 1;
+        if (!verify_view_surface(g_view, "initial")) ok = 0;
+
+        if (ok && g_window) {
+            NSRect f = g_window.frame;
+            f.size.width += 140.0;
+            f.size.height += 90.0;
+            [g_window setFrame:f display:YES];
+            if (!verify_view_surface(g_view, "resize-grow")) ok = 0;
+        }
+        if (ok && g_window) {
+            NSRect f = g_window.frame;
+            f.size.width -= 180.0;
+            f.size.height -= 120.0;
+            [g_window setFrame:f display:YES];
+            if (!verify_view_surface(g_view, "resize-shrink")) ok = 0;
+        }
+        if (ok && g_window) {
+            [del windowDidEndLiveResize:nil];
+            mac_close_window();
+            if (g_view.layer.contents != nil) {
+                fprintf(stderr, "[gui-smoke] hide: expected layer.contents == nil after close\n");
+                ok = 0;
+            }
+        }
+        if (ok && g_window) {
+            [del showWindow];
+            if (!verify_view_surface(g_view, "reopen")) ok = 0;
+        }
+
+        [NSObject cancelPreviousPerformRequestsWithTarget:del];
+        stop_fs_watcher_stream();
+        [del stopBlinkTimer];
+        if (g_view) {
+            [g_view releaseAllSlotsAndClearLayer];
+        }
+        if (g_window) {
+            [g_window orderOut:nil];
+        }
+        MacCallbacks cleared = {0};
+        del.cb = cleared;
+        if (g_view) g_view.cb = cleared;
+        g_view = nil;
+        g_window = nil;
+        g_delegate = nil;
+        return ok ? 0 : 1;
+    }
+}
+
 void mac_run_app(MacCallbacks cb) {
     @autoreleasepool {
         [NSApplication sharedApplication];
@@ -1526,6 +1923,7 @@ void mac_run_app(MacCallbacks cb) {
         g_delegate = del;
         [NSApp setDelegate:del];
         [NSApp run];
+        [NSObject cancelPreviousPerformRequestsWithTarget:del];
         stop_fs_watcher_stream();
         [del stopBlinkTimer];
         MacCallbacks cleared = {0};

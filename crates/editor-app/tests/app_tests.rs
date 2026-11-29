@@ -2820,9 +2820,10 @@ fn pane_dividers_and_sidebar_resize_handles_double_click_reset_and_ipc() {
     assert!((app.sidebar.width_pt() - 220.0).abs() < 0.5);
     assert_eq!(host.cursor, Some(CursorShape::Arrow));
 
-    // Clicking the sidebar header's single minimize icon hides the sidebar cleanly.
+    // Clicking the left-docked sidebar's toggle icon (top-left) hides the sidebar, and clicking
+    // the exact same pixel coordinate again expands it back with zero mouse travel!
     app.render(&mut raster);
-    let min_x = (app.layout.sidebar.right() - 24) as f32;
+    let min_x = (app.layout.sidebar.x + 24) as f32;
     let min_y = (app.layout.sidebar.y + 30) as f32;
     app.handle_event(
         InputEvent::MouseDown {
@@ -2836,9 +2837,24 @@ fn pane_dividers_and_sidebar_resize_handles_double_click_reset_and_ipc() {
         &mut clip,
         &mut host,
     );
-    assert!(!app.sidebar.is_visible(), "clicking header minimize icon hides sidebar");
-    app.toggle_sidebar(&mut host);
-    assert!(app.sidebar.is_visible());
+    assert!(!app.sidebar.is_visible(), "clicking left header toggle icon hides sidebar");
+    app.render(&mut raster);
+    app.handle_event(
+        InputEvent::MouseDown {
+            x_px: min_x,
+            y_px: min_y,
+            button: MouseButton::Left,
+            click_count: 1,
+            mods: Modifiers::NONE,
+        },
+        &mut raster,
+        &mut clip,
+        &mut host,
+    );
+    assert!(
+        app.sidebar.is_visible(),
+        "clicking the exact same top-left pixel must expand the sidebar back open"
+    );
 
     let (reply, _, _) = app.execute_ipc(
         &IpcCommand::Action("pane-ratio:cols=35%".into()),

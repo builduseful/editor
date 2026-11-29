@@ -16,6 +16,7 @@ pub mod raster;
 pub mod surface;
 pub mod update;
 pub mod version;
+pub mod window;
 
 pub use fs::{
     ensure_private_dir, set_private_file_permissions, DirEntry, EntryKind, FileHandle, FileLock,
@@ -42,3 +43,8 @@ pub use update::{
     ReleaseManifest, UpdateCheckOutcome, UpdateInfo, RELEASE_MANIFEST_URL,
 };
 pub use version::{compare_semver, SemVer, APP_VERSION, BUNDLE_IDENTIFIER};
+pub use window::{
+    ensure_frame_on_displays, resolve_window_placement, DisplayInfo, LogicalRect,
+    ResolvedWindowPlacement, WindowGeometry, WindowMode, DEFAULT_WINDOW_SIZE_PT,
+    MIN_WINDOW_SIZE_PT, WINDOW_GEOMETRY_PREF_KEY,
+};
