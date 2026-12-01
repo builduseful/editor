@@ -1,21 +1,9 @@
-//! Lightweight local IPC over a per-user `0600` Unix domain socket (zero external crates).
-//!
-//! Gives the `editor` CLI (and AI agents driving it) full deterministic inspection and
-//! control over a running GUI instance: `status`, `open`, `goto`, `select`, `insert`,
-//! `find`, `save`, `undo`, `redo`, `action`, and `close`/`quit`.
+//! Wire protocol for local IPC between the `editor` CLI (and agents driving it) and a running
+//! GUI: `status`, `open`, `goto`, `select`, `insert`, `find`, `save`, `undo`, `redo`,
+//! `action`, and `close`/`quit`. The transport (a per-user socket) lives in `editor-os`.
 
-use std::collections::VecDeque;
-use std::io::{BufRead, BufReader, Write};
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
-use std::thread;
-use std::time::Duration;
-
-#[cfg(unix)]
-use std::os::unix::fs::PermissionsExt;
-#[cfg(unix)]
-use std::os::unix::net::{UnixListener, UnixStream};
+use std::io::Write;
+use std::path::PathBuf;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum IpcCommand {
@@ -67,7 +55,7 @@ pub enum IpcReply {
 }
 
 /// Lossless single-line escaping for wire payloads (`\` -> `\\`, `\n` -> `\n`, `\r` -> `\r`, `\t` -> `\t`).
-fn escape_field(s: &str) -> String {
+pub(crate) fn escape_field(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for ch in s.chars() {
         match ch {
@@ -81,7 +69,7 @@ fn escape_field(s: &str) -> String {
     out
 }
 
-fn unescape_field(s: &str) -> String {
+pub(crate) fn unescape_field(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     let mut chars = s.chars();
     while let Some(ch) = chars.next() {
@@ -105,7 +93,7 @@ fn unescape_field(s: &str) -> String {
 }
 
 impl IpcCommand {
-    fn to_wire(&self) -> String {
+    pub fn to_wire(&self) -> String {
         match self {
             IpcCommand::Status => "STATUS\n".to_string(),
             IpcCommand::Open(p) => format!("OPEN {}\n", escape_field(&p.to_string_lossy())),
@@ -157,7 +145,7 @@ impl IpcCommand {
         }
     }
 
-    fn from_wire(line: &str) -> Option<Self> {
+    pub fn from_wire(line: &str) -> Option<Self> {
         let trimmed = line.trim_end_matches(['\r', '\n']);
         if trimmed == "STATUS" {
             return Some(IpcCommand::Status);
@@ -250,7 +238,7 @@ impl IpcCommand {
 }
 
 impl IpcReply {
-    fn to_wire(&self) -> String {
+    pub fn to_wire(&self) -> String {
         match self {
             IpcReply::Pong => "OK PONG\n".to_string(),
             IpcReply::Opened => "OK OPENED\n".to_string(),
@@ -261,7 +249,7 @@ impl IpcReply {
         }
     }
 
-    fn from_wire(line: &str) -> Self {
+    pub fn from_wire(line: &str) -> Self {
         let trimmed = line.trim_end_matches(['\r', '\n']);
         match trimmed {
             "OK PONG" => IpcReply::Pong,
@@ -281,219 +269,45 @@ impl IpcReply {
     }
 }
 
-/// Resolve the canonical per-user IPC socket path (honors `EDITOR_IPC_SOCK` for isolated tests).
-/// Uses `/tmp/editor-ipc-<uid>.sock` on Unix so GUI apps launched via macOS LaunchServices
-/// (which have a different `$TMPDIR` than terminal shells) and CLI processes always meet!
-pub fn default_socket_path() -> PathBuf {
-    if let Ok(override_path) = std::env::var("EDITOR_IPC_SOCK") {
-        if !override_path.is_empty() {
-            return PathBuf::from(override_path);
-        }
-    }
-    #[cfg(unix)]
-    {
-        extern "C" {
-            fn getuid() -> u32;
-        }
-        let uid = unsafe { getuid() };
-        PathBuf::from(format!("/tmp/editor-ipc-{uid}.sock"))
-    }
-    #[cfg(not(unix))]
-    {
-        std::env::temp_dir().join("editor-ipc.sock")
-    }
-}
-
+/// A command received from a client. The connection travels with it, so `respond` writes the
+/// reply synchronously: once it returns, the reply is on the wire (safe to quit right after).
+/// Dropping it without responding closes the connection (the client sees no reply).
 pub struct PendingIpc {
     pub cmd: IpcCommand,
-    reply_slot: Arc<(Mutex<Option<IpcReply>>, std::sync::Condvar)>,
+    out: Box<dyn std::io::Write + Send>,
 }
 
 impl PendingIpc {
-    pub fn respond(self, reply: IpcReply) {
-        let (lock, cvar) = &*self.reply_slot;
-        let mut guard = lock.lock().unwrap();
-        *guard = Some(reply);
-        cvar.notify_one();
+    /// Pair a received command with the connection its reply goes back on (transports only).
+    pub fn new(cmd: IpcCommand, out: Box<dyn std::io::Write + Send>) -> Self {
+        Self { cmd, out }
+    }
+
+    pub fn respond(mut self, reply: IpcReply) {
+        let _ = self.out.write_all(reply.to_wire().as_bytes());
+        let _ = self.out.flush();
     }
 }
 
-/// Non-blocking IPC server running a tiny background accept thread.
-/// Removes its socket file cleanly on Drop.
-pub struct IpcServer {
-    socket_path: PathBuf,
-    queue: Arc<Mutex<VecDeque<PendingIpc>>>,
-    stop: Arc<AtomicBool>,
+/// Commands from local clients, read on the main thread by the app. Dropping it stops the
+/// transport and removes its endpoint (e.g. the socket file).
+pub struct IpcInbox {
+    rx: std::sync::mpsc::Receiver<PendingIpc>,
+    _transport: Box<dyn Send>,
 }
 
-impl IpcServer {
-    #[cfg(unix)]
-    pub fn bind(
-        socket_path: PathBuf,
-        on_wake: Arc<dyn Fn() + Send + Sync>,
-    ) -> std::io::Result<Self> {
-        if std::fs::symlink_metadata(&socket_path).is_ok() {
-            if verify_socket_owner(&socket_path).is_err() {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::PermissionDenied,
-                    "IPC socket path is occupied by a file owned by another user",
-                ));
-            }
-            if matches!(send_ping(&socket_path), Ok(IpcReply::Pong)) {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::AddrInUse,
-                    "another editor GUI instance is already listening",
-                ));
-            }
-            let _ = std::fs::remove_file(&socket_path);
+impl IpcInbox {
+    /// `transport` is kept alive (and dropped) with the inbox.
+    pub fn new(rx: std::sync::mpsc::Receiver<PendingIpc>, transport: Box<dyn Send>) -> Self {
+        Self {
+            rx,
+            _transport: transport,
         }
-
-        let listener = UnixListener::bind(&socket_path)?;
-        let _ = std::fs::set_permissions(&socket_path, std::fs::Permissions::from_mode(0o600));
-
-        let queue: Arc<Mutex<VecDeque<PendingIpc>>> = Arc::new(Mutex::new(VecDeque::new()));
-        let stop = Arc::new(AtomicBool::new(false));
-
-        let q_clone = Arc::clone(&queue);
-        let stop_clone = Arc::clone(&stop);
-
-        // Blocking `accept()` -> ZERO idle CPU wakeups (0.00% idle CPU)!
-        thread::spawn(move || {
-            while !stop_clone.load(Ordering::Relaxed) {
-                match listener.accept() {
-                    Ok((stream, _)) => {
-                        if stop_clone.load(Ordering::Relaxed) {
-                            break;
-                        }
-                        let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
-                        let _ = stream.set_write_timeout(Some(Duration::from_secs(3)));
-                        handle_client(stream, &q_clone, &on_wake);
-                    }
-                    Err(_) => {
-                        if stop_clone.load(Ordering::Relaxed) {
-                            break;
-                        }
-                        thread::sleep(Duration::from_millis(50));
-                    }
-                }
-            }
-        });
-
-        Ok(Self {
-            socket_path,
-            queue,
-            stop,
-        })
     }
 
     pub fn try_recv(&self) -> Option<PendingIpc> {
-        self.queue.lock().unwrap().pop_front()
+        self.rx.try_recv().ok()
     }
-
-    pub fn socket_path(&self) -> &Path {
-        &self.socket_path
-    }
-}
-
-impl Drop for IpcServer {
-    fn drop(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
-        // Unblock blocking `accept()` cleanly, then remove the socket file.
-        #[cfg(unix)]
-        let _ = UnixStream::connect(&self.socket_path);
-        let _ = std::fs::remove_file(&self.socket_path);
-    }
-}
-
-#[cfg(unix)]
-fn handle_client(
-    mut stream: UnixStream,
-    queue: &Arc<Mutex<VecDeque<PendingIpc>>>,
-    on_wake: &Arc<dyn Fn() + Send + Sync>,
-) {
-    use std::io::Read;
-    const MAX_IPC_LINE_BYTES: u64 = 1024 * 1024;
-    let cloned = match stream.try_clone() {
-        Ok(s) => s,
-        Err(_) => return,
-    };
-    let mut reader = BufReader::new(cloned.take(MAX_IPC_LINE_BYTES));
-    let mut line = String::new();
-    if reader.read_line(&mut line).is_err() || line.is_empty() {
-        return;
-    }
-    let trimmed = line.trim_end_matches(['\r', '\n']);
-    let reply = if trimmed == "PING" {
-        IpcReply::Pong
-    } else {
-        match IpcCommand::from_wire(trimmed) {
-            None => IpcReply::Error(format!("unknown IPC command: {trimmed}")),
-            Some(cmd) => {
-                let slot = Arc::new((Mutex::new(None), std::sync::Condvar::new()));
-                {
-                    let mut q = queue.lock().unwrap();
-                    q.push_back(PendingIpc {
-                        cmd,
-                        reply_slot: Arc::clone(&slot),
-                    });
-                }
-                on_wake();
-                let (lock, cvar) = &*slot;
-                let guard = lock.lock().unwrap();
-                let (mut guard, _) = cvar
-                    .wait_timeout_while(guard, Duration::from_secs(3), |r| r.is_none())
-                    .unwrap();
-                guard
-                    .take()
-                    .unwrap_or_else(|| IpcReply::Error("GUI did not respond in time".to_string()))
-            }
-        }
-    };
-    let _ = stream.write_all(reply.to_wire().as_bytes());
-    let _ = stream.flush();
-}
-
-/// `/tmp` is world-writable: refuse to talk to (or replace) a socket that is not a real socket
-/// owned by the current user, so another local account can never impersonate the editor.
-#[cfg(unix)]
-fn verify_socket_owner(socket_path: &Path) -> std::io::Result<()> {
-    use std::os::unix::fs::{FileTypeExt, MetadataExt};
-    extern "C" {
-        fn getuid() -> u32;
-    }
-    let meta = std::fs::symlink_metadata(socket_path)?;
-    let uid = unsafe { getuid() };
-    if !meta.file_type().is_socket() || meta.uid() != uid {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::PermissionDenied,
-            "IPC socket is not owned by the current user",
-        ));
-    }
-    Ok(())
-}
-
-#[cfg(unix)]
-pub fn send_ping(socket_path: &Path) -> std::io::Result<IpcReply> {
-    send_raw(socket_path, "PING\n")
-}
-
-#[cfg(unix)]
-pub fn send_command(socket_path: &Path, cmd: &IpcCommand) -> std::io::Result<IpcReply> {
-    send_raw(socket_path, &cmd.to_wire())
-}
-
-#[cfg(unix)]
-fn send_raw(socket_path: &Path, wire: &str) -> std::io::Result<IpcReply> {
-    verify_socket_owner(socket_path)?;
-    let mut stream = UnixStream::connect(socket_path)?;
-    stream.set_read_timeout(Some(Duration::from_secs(3)))?;
-    stream.set_write_timeout(Some(Duration::from_secs(3)))?;
-    stream.write_all(wire.as_bytes())?;
-    stream.flush()?;
-    let mut reader = BufReader::new(stream);
-    let mut line = String::new();
-    reader.read_line(&mut line)?;
-    Ok(IpcReply::from_wire(&line))
 }
 
 #[cfg(test)]
@@ -541,45 +355,5 @@ mod tests {
             let wire = c.to_wire();
             assert_eq!(IpcCommand::from_wire(&wire), Some(c));
         }
-    }
-
-    #[test]
-    fn ipc_server_and_client_round_trip() {
-        let sock = std::env::temp_dir().join(format!("editor_ipc_unit_{}.sock", std::process::id()));
-        let _ = std::fs::remove_file(&sock);
-        let woken = Arc::new(AtomicBool::new(false));
-        let w2 = Arc::clone(&woken);
-        let server = IpcServer::bind(
-            sock.clone(),
-            Arc::new(move || {
-                w2.store(true, Ordering::SeqCst);
-            }),
-        )
-        .unwrap();
-
-        assert_eq!(send_ping(&sock).unwrap(), IpcReply::Pong);
-
-        let s2 = sock.clone();
-        let client_t = thread::spawn(move || send_command(&s2, &IpcCommand::Status).unwrap());
-
-        let mut received = None;
-        for _ in 0..100 {
-            if let Some(p) = server.try_recv() {
-                received = Some(p);
-                break;
-            }
-            thread::sleep(Duration::from_millis(5));
-        }
-        let pending = received.expect("server should receive STATUS command");
-        assert!(woken.load(Ordering::SeqCst));
-        assert_eq!(pending.cmd, IpcCommand::Status);
-        pending.respond(IpcReply::Json("{\"dirty\":false}".to_string()));
-        assert_eq!(
-            client_t.join().unwrap(),
-            IpcReply::Json("{\"dirty\":false}".to_string())
-        );
-
-        drop(server);
-        assert!(!sock.exists(), "socket should be removed on drop");
     }
 }

@@ -7,6 +7,9 @@ pub struct Modifiers {
     pub alt: bool,
     /// Command on macOS, Super/Meta on Linux/Windows.
     pub meta: bool,
+    /// The platform's main shortcut modifier (Command on macOS, Ctrl elsewhere). Adapters
+    /// report physical keys only; the app fills this from `Conventions` on event entry.
+    pub primary: bool,
 }
 
 impl Modifiers {
@@ -15,19 +18,13 @@ impl Modifiers {
         ctrl: false,
         alt: false,
         meta: false,
+        primary: false,
     };
 
-    /// Primary shortcut modifier (Cmd on macOS, Ctrl elsewhere).
+    /// Primary shortcut modifier (Cmd on macOS, Ctrl elsewhere); see the `primary` field.
     #[inline]
     pub fn primary(self) -> bool {
-        #[cfg(target_os = "macos")]
-        {
-            self.meta
-        }
-        #[cfg(not(target_os = "macos"))]
-        {
-            self.ctrl
-        }
+        self.primary
     }
 }
 
@@ -200,6 +197,15 @@ pub enum InputEvent {
         y_px: f32,
         mods: Modifiers,
     },
+    /// Wheel scrolling in whole lines (mice without precise deltas). The app converts it to
+    /// `Scroll` with the document's real line height.
+    ScrollLines {
+        dx: f32,
+        dy: f32,
+        x_px: f32,
+        y_px: f32,
+        mods: Modifiers,
+    },
     FocusChanged(bool),
     SystemThemeChanged(SystemTheme),
     OpenPath(PathBuf),
@@ -207,10 +213,16 @@ pub enum InputEvent {
     /// Empty list requests a lightweight reconciliation of currently loaded directories and open buffers.
     FsChanged(Vec<PathBuf>),
     Command(AppCommand),
-    /// Periodic caret blink / debounce timer tick (`now_ms` monotonic milliseconds).
-    Tick {
-        now_ms: u64,
-    },
+    /// The adapter's one-shot timer reached `EditorApp::next_wakeup_ms`, or `Services::wake`
+    /// was called (a background result is ready).
+    Wake,
+    /// The user moved, resized, or changed the mode of the window (persisted by the app).
+    WindowGeometry(crate::WindowGeometry),
+    /// The window was shown (`true`) or hidden, minimized or closed (`false`). While hidden
+    /// the app watches nothing, trims caches and never wakes.
+    WindowVisible(bool),
+    /// The process is about to exit: persist everything now.
+    WillTerminate,
     /// External OS file drag lifecycle (e.g. Finder file dragged over the window).
     ExternalDrag {
         phase: DragPhase,

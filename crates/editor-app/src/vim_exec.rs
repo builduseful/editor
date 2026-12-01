@@ -4,7 +4,7 @@
 use editor_core::{
     next_grapheme_boundary, next_word_boundary, prev_grapheme_boundary, word_range_at,
 };
-use editor_platform::{AppCommand, Clipboard, GlyphRasterizer, PlatformHost};
+use editor_platform::{AppCommand, GlyphRasterizer, PlatformHost};
 
 use crate::vim::{
     FindCharKind, InsertEntry, TextObject, VimAction, VimMode, VimMotion, VimOperator,
@@ -16,7 +16,6 @@ impl EditorApp {
         &mut self,
         action: VimAction,
         rasterizer: &mut dyn GlyphRasterizer,
-        clipboard: &mut dyn Clipboard,
         host: &mut dyn PlatformHost,
     ) {
         match action {
@@ -118,10 +117,10 @@ impl EditorApp {
                 if matches!(motion, VimMotion::Up | VimMotion::Down | VimMotion::FileTop | VimMotion::FileBottom) {
                     let (la, _) = self.doc.byte_to_line_col(a);
                     let (lb, _) = self.doc.byte_to_line_col(b);
-                    self.apply_vim_line_range(op, la, lb, rasterizer, clipboard, host);
+                    self.apply_vim_line_range(op, la, lb, rasterizer, host);
                 } else if b > a {
                     self.vim.last_yank_linewise = false;
-                    self.apply_vim_byte_range(op, a, b, rasterizer, clipboard, host);
+                    self.apply_vim_byte_range(op, a, b, rasterizer, host);
                 } else {
                     self.mark_dirty_rect(self.layout.status_bar);
                     host.request_redraw();
@@ -132,13 +131,13 @@ impl EditorApp {
                 let (line, _) = self.doc.byte_to_line_col(self.caret);
                 let max_line = self.doc.editable_line_count().saturating_sub(1);
                 let end_line = (line + count.saturating_sub(1)).min(max_line);
-                self.apply_vim_line_range(op, line, end_line, rasterizer, clipboard, host);
+                self.apply_vim_line_range(op, line, end_line, rasterizer, host);
             }
             VimAction::OperatorTextObject { op, obj } => {
                 self.extra_cursors.clear();
                 if let Some((a, b)) = self.resolve_text_object(obj) {
                     self.vim.last_yank_linewise = false;
-                    self.apply_vim_byte_range(op, a, b, rasterizer, clipboard, host);
+                    self.apply_vim_byte_range(op, a, b, rasterizer, host);
                 } else {
                     self.mark_dirty_rect(self.layout.status_bar);
                     host.request_redraw();
@@ -156,14 +155,14 @@ impl EditorApp {
                         let (line, _) = self.doc.byte_to_line_col(self.caret);
                         (line, line)
                     };
-                    self.apply_vim_line_range(op, la, lb, rasterizer, clipboard, host);
+                    self.apply_vim_line_range(op, la, lb, rasterizer, host);
                 } else if let Some((a, b)) = self.selection() {
                     if matches!(op, VimOperator::Indent | VimOperator::Outdent) {
                         let (la, _) = self.doc.byte_to_line_col(a);
                         let (lb, _) = self.doc.byte_to_line_col(b.saturating_sub(1).max(a));
-                        self.apply_vim_line_range(op, la, lb, rasterizer, clipboard, host);
+                        self.apply_vim_line_range(op, la, lb, rasterizer, host);
                     } else {
-                        self.apply_vim_byte_range(op, a, b, rasterizer, clipboard, host);
+                        self.apply_vim_byte_range(op, a, b, rasterizer, host);
                     }
                 } else {
                     // Immediate charwise visual operator (`vd`, `vy`, `vc`, `v>`, `v<`) with no
@@ -171,13 +170,13 @@ impl EditorApp {
                     // for indent/outdent).
                     let (line, col) = self.doc.byte_to_line_col(self.caret);
                     if matches!(op, VimOperator::Indent | VimOperator::Outdent) {
-                        self.apply_vim_line_range(op, line, line, rasterizer, clipboard, host);
+                        self.apply_vim_line_range(op, line, line, rasterizer, host);
                     } else if let Some((ls, content_end, _)) = self.doc.line_byte_range(line) {
                         let content = self.doc.line_content(line).unwrap_or_default();
                         let next = next_grapheme_boundary(&content, col.min(content.len()));
                         let end = (ls + next as u64).min(content_end);
                         if end > self.caret || op == VimOperator::Change {
-                            self.apply_vim_byte_range(op, self.caret, end, rasterizer, clipboard, host);
+                            self.apply_vim_byte_range(op, self.caret, end, rasterizer, host);
                         } else {
                             self.mark_dirty();
                             host.request_redraw();
@@ -264,7 +263,7 @@ impl EditorApp {
                                     &self.doc.read_range(self.caret, del_len as usize),
                                 )
                                 .into_owned();
-                                clipboard.set_text(&slice);
+                                host.clipboard_set(&slice);
                                 self.vim.last_yank_linewise = false;
                                 let _ = self.doc.edit(self.caret, del_len, "", self.now_ms, false);
                                 self.after_document_mutated(rasterizer, host);
@@ -303,7 +302,7 @@ impl EditorApp {
                     let len = (del_end - del_start) as usize;
                     let s = String::from_utf8_lossy(&self.doc.read_range(del_start, len))
                         .into_owned();
-                    clipboard.set_text(&s);
+                    host.clipboard_set(&s);
                     self.vim.last_yank_linewise = false;
                     if let Ok(pos) = self.doc.edit(del_start, len as u64, "", self.now_ms, false) {
                         self.caret = pos;
@@ -357,7 +356,7 @@ impl EditorApp {
             }
             VimAction::Paste { before, linewise } => {
                 self.extra_cursors.clear();
-                let Some(text) = clipboard.get_text() else {
+                let Some(text) = host.clipboard_get() else {
                     return;
                 };
                 if text.is_empty() {
@@ -415,10 +414,10 @@ impl EditorApp {
                     }
                 }
             }
-            VimAction::Undo => self.handle_command(AppCommand::Undo, rasterizer, clipboard, host),
-            VimAction::Redo => self.handle_command(AppCommand::Redo, rasterizer, clipboard, host),
+            VimAction::Undo => self.handle_command(AppCommand::Undo, rasterizer, host),
+            VimAction::Redo => self.handle_command(AppCommand::Redo, rasterizer, host),
             VimAction::OpenFind => {
-                self.handle_command(AppCommand::Find, rasterizer, clipboard, host)
+                self.handle_command(AppCommand::Find, rasterizer, host)
             }
             VimAction::SearchNext(forward) => {
                 self.jump_search_match(forward, rasterizer, host);
@@ -449,10 +448,10 @@ impl EditorApp {
             VimAction::SplitDown => self.split_pane_down(None, host),
             VimAction::CloseSplit => self.request_close_active_pane(host),
             VimAction::OnlyActivePane => {
-                self.handle_command(AppCommand::OnlyActivePane, rasterizer, clipboard, host)
+                self.handle_command(AppCommand::OnlyActivePane, rasterizer, host)
             }
             VimAction::ToggleZoomPane => {
-                self.handle_command(AppCommand::ToggleZoomPane, rasterizer, clipboard, host)
+                self.handle_command(AppCommand::ToggleZoomPane, rasterizer, host)
             }
             VimAction::SwapPanes => self.swap_panes(host),
             VimAction::FocusPaneLeft => self.focus_direction(crate::Direction::Left, host),
@@ -461,31 +460,31 @@ impl EditorApp {
             VimAction::FocusPaneDown => self.focus_direction(crate::Direction::Down, host),
             VimAction::FocusOtherPane => self.focus_next_pane(host),
             VimAction::TogglePin => {
-                self.handle_command(AppCommand::TogglePin, rasterizer, clipboard, host)
+                self.handle_command(AppCommand::TogglePin, rasterizer, host)
             }
             VimAction::ShowPins => {
-                self.handle_command(AppCommand::ShowPins, rasterizer, clipboard, host)
+                self.handle_command(AppCommand::ShowPins, rasterizer, host)
             }
             VimAction::JumpPin(slot) => {
-                self.handle_command(AppCommand::JumpPin(slot), rasterizer, clipboard, host)
+                self.handle_command(AppCommand::JumpPin(slot), rasterizer, host)
             }
             VimAction::NextTab => {
-                self.handle_command(AppCommand::NextTab, rasterizer, clipboard, host)
+                self.handle_command(AppCommand::NextTab, rasterizer, host)
             }
             VimAction::PrevTab => {
-                self.handle_command(AppCommand::PrevTab, rasterizer, clipboard, host)
+                self.handle_command(AppCommand::PrevTab, rasterizer, host)
             }
             VimAction::ToggleLastBuffer => {
-                self.handle_command(AppCommand::ToggleLastBuffer, rasterizer, clipboard, host)
+                self.handle_command(AppCommand::ToggleLastBuffer, rasterizer, host)
             }
             VimAction::QuickOpen => {
-                self.handle_command(AppCommand::QuickOpen, rasterizer, clipboard, host)
+                self.handle_command(AppCommand::QuickOpen, rasterizer, host)
             }
             VimAction::ProjectSearch => {
-                self.handle_command(AppCommand::ProjectSearch, rasterizer, clipboard, host)
+                self.handle_command(AppCommand::ProjectSearch, rasterizer, host)
             }
             VimAction::FocusSidebar => {
-                self.handle_command(AppCommand::FocusSidebar, rasterizer, clipboard, host)
+                self.handle_command(AppCommand::FocusSidebar, rasterizer, host)
             }
         }
     }
@@ -825,13 +824,12 @@ impl EditorApp {
         a: u64,
         b: u64,
         rasterizer: &mut dyn GlyphRasterizer,
-        clipboard: &mut dyn Clipboard,
         host: &mut dyn PlatformHost,
     ) {
         let len = (b - a) as usize;
         if !matches!(op, VimOperator::Indent | VimOperator::Outdent) {
             let text = String::from_utf8_lossy(&self.doc.read_range(a, len)).into_owned();
-            clipboard.set_text(&text);
+            host.clipboard_set(&text);
         }
         match op {
             VimOperator::Yank => {
@@ -859,7 +857,7 @@ impl EditorApp {
             VimOperator::Indent | VimOperator::Outdent => {
                 let (la, _) = self.doc.byte_to_line_col(a);
                 let (lb, _) = self.doc.byte_to_line_col(b.saturating_sub(1).max(a));
-                self.apply_vim_line_range(op, la, lb, rasterizer, clipboard, host);
+                self.apply_vim_line_range(op, la, lb, rasterizer, host);
             }
         }
     }
@@ -870,7 +868,6 @@ impl EditorApp {
         start_line: usize,
         end_line: usize,
         rasterizer: &mut dyn GlyphRasterizer,
-        clipboard: &mut dyn Clipboard,
         host: &mut dyn PlatformHost,
     ) {
         let Some((start_b, _, _)) = self.doc.line_byte_range(start_line) else {
@@ -888,7 +885,7 @@ impl EditorApp {
                 if !text.ends_with('\n') {
                     text.push('\n');
                 }
-                clipboard.set_text(&text);
+                host.clipboard_set(&text);
                 self.anchor = self.caret;
                 let lines = end_line - start_line + 1;
                 self.set_notice(format!("Yanked {lines} line{}", if lines == 1 { "" } else { "s" }), false);
@@ -919,7 +916,7 @@ impl EditorApp {
                 if !text.ends_with('\n') {
                     text.push('\n');
                 }
-                clipboard.set_text(&text);
+                host.clipboard_set(&text);
                 let del_len = del_e - del_s;
                 if let Ok(pos) = self.doc.edit(del_s, del_len, "", self.now_ms, false) {
                     let (new_l, _) = self.doc.byte_to_line_col(pos);
@@ -939,7 +936,7 @@ impl EditorApp {
                 let len = (end_content_b - start_b) as usize;
                 let text =
                     String::from_utf8_lossy(&self.doc.read_range(start_b, len)).into_owned();
-                clipboard.set_text(&format!("{text}\n"));
+                host.clipboard_set(&format!("{text}\n"));
                 if let Ok(pos) = self
                     .doc
                     .edit(start_b, len as u64, &indent, self.now_ms, false)

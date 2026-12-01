@@ -3,6 +3,7 @@
 //! Exercises the real `NSWindow` + `EditorSurfaceView` + AppKit `_NSViewBackingLayer` +
 //! `updateLayer` + `IOSurface` presentation pipeline across initial launch, live resize
 //! (grow & shrink), hide/close GPU release, reopen, and `WindowGeometry` persistence.
+#![cfg(target_os = "macos")]
 
 use std::process::Command;
 

@@ -3,6 +3,7 @@
 //! Renders every pixel (document view, gutter, custom overlay scrollbars, lazy file
 //! sidebar, find/replace bar, go-to-line bar, status bar) into a CPU `Framebuffer`
 //! using the **Build Useful** design system tokens.
+#![forbid(unsafe_code)]
 
 pub mod atlas;
 pub mod chrome;

@@ -11,20 +11,29 @@ following the **Build Useful** design system.
    OS/`.`gitignore` walker, JSON serializer/parser, IPC, and CLI — is written in
    pure Rust (`std` only). Zero external crates means sub-second incremental
    builds, full auditability, tiny binaries, and complete architectural control.
-2. **Minimal, razor-thin Platform Adapter boundary (`editor-platform`).** Only
-   irreducible OS services sit behind Rust traits:
+2. **Strict portability boundary (`editor-platform`).** Portable crates never touch
+   the OS; they reach it only through a small contract (see AGENTS.md for the rules):
    - `FileSystem`: file I/O (`pread`/`pwrite`), `read_prefix_into`, stat/identity,
      directory reads, atomic temp+rename, CoW clone (`clonefile` on APFS with
      portable copy fallback), advisory lockfile.
    - `GlyphRasterizer`: **2 methods** (`font_metrics`, `rasterize`) returning an
      `Alpha8` coverage bitmap (text) or `Rgba32` bitmap (color emoji) for a
      single grapheme cluster. The OS font engine is only called on atlas misses.
-   - `Clipboard`: `get_text` / `set_text`.
-   - `PlatformHost`: window title, cursor shape, open/save/confirm dialogs,
-     persisted preferences, single-stream directory watcher (`FSEvents` on macOS,
-     with optional secondary `.git` metadata directory for monorepo subfolders
-     and worktrees), redraw/quit signals, native HTTPS fetcher, and optional
-     `MainLoopWaker` for zero-polling background wakeups.
+   - `PlatformHost` (main thread, one per adapter): window title, cursor, file
+     dialogs, clipboard, redraw/quit, show/hide window, monotonic clock, and
+     `watch(roots, skip)` (recursive, event-driven; the app decides what to watch
+     and stops watching while the window is hidden).
+   - `Services` (any thread, implemented once in `editor-os`): wake the main loop,
+     HTTPS GET, `git` (no prompts, no optional locks, capped output), updater
+     target/install/relaunch, reveal in the file manager, open a vetted URL.
+   - `HostInfo` + `Conventions::for_os`: the OS's facts (home and state dirs) and
+     conventions (primary modifier, shortcut labels, menu layout, close-window
+     behaviour, ignore tables) as plain data — the only `match` on the OS.
+   - `IpcInbox`: CLI/agent commands, drained by the app on `InputEvent::Wake`.
+   - `Prefs`: a small key/value file in the state directory, written in batches.
+   - The app pulls nothing from adapters: they read `needs_render`,
+     `next_wakeup_ms` (one one-shot timer, no polling), `menu()` and
+     `initial_placement`, and deliver everything else as `InputEvent`s.
    - `IgnoreRules`, `GitIgnoreLayer` & `matches_path_filter`: declarative per-OS
      workspace ignore tables (`macos`, `linux`, `windows`, `unix_generic`),
      hierarchical `.gitignore` matching (including ancestor `.gitignore` layers
@@ -38,8 +47,8 @@ following the **Build Useful** design system.
      SHA-256 verification, CDN `release.json` manifest validation, and atomic
      bundle swap for GitHub Releases auto-updates.
    - **Presentation**: the renderer paints directly into a premultiplied BGRA8
-     surface (`IOSurface` zero-copy on macOS) with dirty rectangles. Porting to
-     Windows or Linux requires only a thin OS adapter with pixel-identical output.
+     surface (`IOSurface` zero-copy on macOS) with dirty rectangles. A new OS needs
+     one adapter crate plus a few `cfg` arms in `editor-os`.
 3. **Speed, memory, CPU, and battery first.**
    - **Monoid B-Tree Piece Table (`editor-core::piece_tree`)**: immutable
      windowed/paged base file (opens multi-GB files lazily in < 1 ms without
@@ -83,35 +92,35 @@ following the **Build Useful** design system.
 
 ```text
                 ┌───────────────┐
-                │editor-platform│  (traits, POD types, ignore, version, IPC, mocks)
-                └───────┬───────┘
-                        │
-        ┌───────────────┼───────────────┐
-        ▼               ▼               ▼
- ┌─────────────┐ ┌─────────────┐ ┌─────────────┐
- │ editor-core │ │editor-macos │ │  (future:   │
- └──────┬──────┘ │  (thin OS   │ │  win/linux) │
-        │        │   adapter)  │ └─────────────┘
-        ▼        └──────┬──────┘
- ┌─────────────┐        │
- │editor-render│        │
- └──────┬──────┘        │
-        ▼               │
- ┌─────────────┐        │
- │ editor-app  │◄───────┘
- └─────────────┘
-        ▲
- ┌──────┴──────┐
- │ editor-cli  │ (shares editor-core + editor-platform directly)
- └─────────────┘
+                │editor-platform│  contract: traits, plain data, Conventions,
+                └───────┬───────┘  wire protocols, pure helpers, headless fakes
+        ┌───────────────┼──────────────────────┐
+        ▼               ▼                      ▼
+ ┌─────────────┐ ┌─────────────┐        ┌─────────────┐
+ │ editor-core │ │  editor-os  │        │  portable:  │
+ └──────┬──────┘ │ (OS code    │        │ no OS access│
+        ▼        │  shared by  │        └─────────────┘
+ ┌─────────────┐ │  binaries)  │
+ │editor-render│ └──┬───────┬──┘
+ └──────┬──────┘    │       │
+        ▼           │       │
+ ┌─────────────┐    │       │
+ │ editor-app  │    │       │
+ └──────┬──────┘    │       │
+        ▼           ▼       ▼
+ ┌──────────────────────┐ ┌────────────┐
+ │ editor-macos (adapter│ │ editor-cli │  (no cfg)
+ │ future: win / linux) │ └────────────┘
+ └──────────────────────┘
 ```
 
 ## Module Overview
 
-- `crates/editor-platform`: `fs`, `git`, `host`, `ignore`, `input`, `ipc`, `raster`, `surface`, `update`, `version`.
+- `crates/editor-platform`: `conventions`, `fs`, `git`, `host`, `ignore`, `input`, `ipc`, `menu`, `prefs`, `raster`, `services`, `surface`, `temp_names`, `update`, `version`, `window`; `tests/boundary.rs` enforces the portability rules.
+- `crates/editor-os`: `fs` (`StdFileSystem`), `host_info`, `ipc` (socket transport, `claim_or_forward`), `launch`, `memory`, `services` (`OsServices`), `update`.
 - `crates/editor-core`: `piece_tree`, `document`, `diff`, `swar`, `regex`, `search`, `grapheme`, `undo`, `syntax`.
 - `crates/editor-render`: `theme`, `atlas`, `painter`, `viewport`, `sidebar`, `tab_strip`, `chrome`, `text_input`, `palette`, `pins`, `shortcuts`.
-- `crates/editor-app`: `lib` (`EditorApp` controller), `keymap`, `buffers`, `panes`, `session`, `autopairs`, `fs_undo`, `vim`, `vim_exec`.
+- `crates/editor-app`: `lib` (`EditorApp` controller), `launch` (`LaunchConfig`, `EditorApp::launch`, `snapshot`), `menu`, `keymap`, `buffers`, `panes`, `session`, `autopairs`, `fs_undo`, `vim`, `vim_exec`.
 - `crates/editor-cli`: `main`, `json`, `json_parse`.
-- `crates/editor-macos`: `main` (`editor-gui`), `bin/bundle_app` (`Editor.app` + pure-Rust `.icns` packager), `objc/mac_adapter.m`.
+- `crates/editor-macos`: `macos` (`editor-gui` adapter; `main` is a stub elsewhere), `bin/bundle_app` (`Editor.app` + pure-Rust `.icns` packager), `objc/mac_adapter.m`.
 - `scripts/install-macos.sh`: zero-clutter macOS installer and uninstaller.

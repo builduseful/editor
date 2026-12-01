@@ -13,7 +13,7 @@
 pub const DEFAULT_WINDOW_SIZE_PT: (u32, u32) = (1120, 740);
 /// Minimum permitted window size in logical points.
 pub const MIN_WINDOW_SIZE_PT: (u32, u32) = (380, 300);
-/// Preference key used across all platforms via `PlatformHost::{load_pref, save_pref}`.
+/// Preference key under which the app stores the window geometry.
 pub const WINDOW_GEOMETRY_PREF_KEY: &str = "WindowGeometry";
 
 const MAX_WINDOW_DIM_PT: u32 = 16_384;

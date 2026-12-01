@@ -121,11 +121,10 @@ fn text_input_edits_selects_and_copies() {
     input.handle_key(Key::Backspace, Modifiers::NONE, None, None);
     assert_eq!(input.text, "hello ");
 
+    // Widgets receive modifiers already resolved by the app (`Conventions::resolve_primary`).
     let primary = Modifiers {
-        #[cfg(target_os = "macos")]
         meta: true,
-        #[cfg(not(target_os = "macos"))]
-        ctrl: true,
+        primary: true,
         ..Modifiers::NONE
     };
     input.handle_key(Key::Char('a'), primary, None, None);
@@ -444,11 +443,10 @@ fn pins_overlay_navigation_reorder_split_and_remove() {
     // Reopen and verify `⌘Enter` / `⌃V` split right and close overlay!
     overlay.open(entries);
     overlay.handle_key(Key::Char('j'), Modifiers::NONE);
+    // Widgets receive modifiers already resolved by the app (`Conventions::resolve_primary`).
     let primary = Modifiers {
-        #[cfg(target_os = "macos")]
         meta: true,
-        #[cfg(not(target_os = "macos"))]
-        ctrl: true,
+        primary: true,
         ..Modifiers::NONE
     };
     assert_eq!(
@@ -463,7 +461,6 @@ fn pins_overlay_navigation_reorder_split_and_remove() {
 
 #[test]
 fn palette_respects_os_home_ignore_rules_gitignore_and_async_streaming() {
-    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
     use editor_platform::IgnoreRules;
     use editor_render::CommandPalette;
@@ -484,7 +481,7 @@ fn palette_respects_os_home_ignore_rules_gitignore_and_async_streaming() {
     fs.add_file(home.join("Projects/app/generated/out.rs"), b"needle_gitignored_dir\n".to_vec());
 
     let mut palette = CommandPalette::new();
-    palette.set_ignore_rules(IgnoreRules::macos(Some(home.clone())));
+    palette.set_ignore_rules(IgnoreRules::new(&editor_platform::IgnoreTables::MACOS, Some(home.clone())));
 
     // 1. Verify Quick Open & Search in Files prune OS vaults + hidden toolchains + `.gitignore`.
     palette.open_project_search(fs.as_ref(), Some(&home), Some("needle_"));
@@ -525,14 +522,8 @@ fn palette_respects_os_home_ignore_rules_gitignore_and_async_streaming() {
     palette.close();
 
     // 2. Verify async runtime path (with waker) opens cleanly, streams to completion, and stops on close.
-    let wakes = Arc::new(AtomicUsize::new(0));
-    let wakes_clone = Arc::clone(&wakes);
-    palette.set_async_runtime(Some((
-        fs.clone(),
-        Arc::new(move || {
-            wakes_clone.fetch_add(1, Ordering::Relaxed);
-        }),
-    )));
+    let services = editor_platform::FakeServices::new();
+    palette.set_async_runtime(Some((fs.clone(), services.clone())));
     palette.invalidate_file_index();
     palette.open_project_search(fs.as_ref(), Some(&home), Some("needle_real"));
     for _ in 0..50 {

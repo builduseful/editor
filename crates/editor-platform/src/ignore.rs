@@ -1,8 +1,8 @@
-//! Platform-specific and `.gitignore`-aware workspace traversal rules.
+//! Per-OS and `.gitignore`-aware workspace traversal rules.
 //!
-//! Each target OS declares its system vaults, package bundles, and home-directory
-//! exclusions in one declarative table here so adding Linux, Windows, or BSD support
-//! requires zero OS-specific branches in `editor-render` or `editor-app`.
+//! Each OS declares its system vaults, package bundles, and home-directory exclusions in one
+//! declarative table here; `Conventions::ignore` selects the table, so adding an OS requires
+//! zero branches in `editor-render` or `editor-app`.
 
 use crate::fs::FileSystem;
 use std::path::{Path, PathBuf};
@@ -126,9 +126,9 @@ const WINDOWS_ROOT_DIR_NAMES: &[&str] = &[
 /// Windows metadata files ignored everywhere.
 const WINDOWS_FILE_NAMES: &[&str] = &["Thumbs.db", "desktop.ini", "NTUSER.DAT"];
 
-/// Declarative per-OS directory/file ignore configuration for workspace walking & search.
-#[derive(Debug, Clone)]
-pub struct IgnoreRules {
+/// Declarative per-OS directory/file ignore tables (selected by `Conventions::ignore`).
+#[derive(Debug)]
+pub struct IgnoreTables {
     pub common_dir_names: &'static [&'static str],
     pub os_dir_names: &'static [&'static str],
     pub dir_suffixes: &'static [&'static str],
@@ -140,90 +140,75 @@ pub struct IgnoreRules {
     /// `.cargo/config.toml`, `.devcontainer`, `.vscode`, ...) searchable inside workspaces.
     pub skip_hidden_dirs_at_home_or_root: bool,
     pub case_insensitive_names: bool,
+}
+
+impl IgnoreTables {
+    pub const MACOS: Self = Self {
+        common_dir_names: COMMON_DIR_NAMES,
+        os_dir_names: MACOS_EXTRA_DIR_NAMES,
+        dir_suffixes: MACOS_DIR_SUFFIXES,
+        home_dir_names: MACOS_HOME_DIR_NAMES,
+        root_dir_names: MACOS_ROOT_DIR_NAMES,
+        file_names: MACOS_FILE_NAMES,
+        skip_hidden_dirs_at_home_or_root: true,
+        case_insensitive_names: false,
+    };
+
+    pub const LINUX: Self = Self {
+        common_dir_names: COMMON_DIR_NAMES,
+        os_dir_names: LINUX_EXTRA_DIR_NAMES,
+        dir_suffixes: &[],
+        home_dir_names: LINUX_HOME_DIR_NAMES,
+        root_dir_names: LINUX_ROOT_DIR_NAMES,
+        file_names: LINUX_FILE_NAMES,
+        skip_hidden_dirs_at_home_or_root: true,
+        case_insensitive_names: false,
+    };
+
+    pub const WINDOWS: Self = Self {
+        common_dir_names: COMMON_DIR_NAMES,
+        os_dir_names: WINDOWS_EXTRA_DIR_NAMES,
+        dir_suffixes: &[],
+        home_dir_names: WINDOWS_HOME_DIR_NAMES,
+        root_dir_names: WINDOWS_ROOT_DIR_NAMES,
+        file_names: WINDOWS_FILE_NAMES,
+        skip_hidden_dirs_at_home_or_root: true,
+        case_insensitive_names: true,
+    };
+
+    pub const UNIX_GENERIC: Self = Self {
+        common_dir_names: COMMON_DIR_NAMES,
+        os_dir_names: LINUX_EXTRA_DIR_NAMES,
+        dir_suffixes: &[],
+        home_dir_names: &[],
+        root_dir_names: LINUX_ROOT_DIR_NAMES,
+        file_names: &[],
+        skip_hidden_dirs_at_home_or_root: true,
+        case_insensitive_names: false,
+    };
+}
+
+/// Ignore tables bound to the user's home directory (home-relative rules need it).
+#[derive(Debug, Clone)]
+pub struct IgnoreRules {
+    pub tables: &'static IgnoreTables,
     pub home_dir: Option<PathBuf>,
 }
 
+impl Default for IgnoreRules {
+    fn default() -> Self {
+        Self::new(crate::Conventions::default().ignore, None)
+    }
+}
+
 impl IgnoreRules {
-    /// Detect the current operating system's ignore configuration and home directory.
-    pub fn for_current_os() -> Self {
-        let home = detect_home_dir();
-        #[cfg(target_os = "macos")]
-        {
-            Self::macos(home)
-        }
-        #[cfg(target_os = "linux")]
-        {
-            Self::linux(home)
-        }
-        #[cfg(target_os = "windows")]
-        {
-            Self::windows(home)
-        }
-        #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
-        {
-            Self::unix_generic(home)
-        }
-    }
-
-    pub fn macos(home_dir: Option<PathBuf>) -> Self {
-        Self {
-            common_dir_names: COMMON_DIR_NAMES,
-            os_dir_names: MACOS_EXTRA_DIR_NAMES,
-            dir_suffixes: MACOS_DIR_SUFFIXES,
-            home_dir_names: MACOS_HOME_DIR_NAMES,
-            root_dir_names: MACOS_ROOT_DIR_NAMES,
-            file_names: MACOS_FILE_NAMES,
-            skip_hidden_dirs_at_home_or_root: true,
-            case_insensitive_names: false,
-            home_dir,
-        }
-    }
-
-    pub fn linux(home_dir: Option<PathBuf>) -> Self {
-        Self {
-            common_dir_names: COMMON_DIR_NAMES,
-            os_dir_names: LINUX_EXTRA_DIR_NAMES,
-            dir_suffixes: &[],
-            home_dir_names: LINUX_HOME_DIR_NAMES,
-            root_dir_names: LINUX_ROOT_DIR_NAMES,
-            file_names: LINUX_FILE_NAMES,
-            skip_hidden_dirs_at_home_or_root: true,
-            case_insensitive_names: false,
-            home_dir,
-        }
-    }
-
-    pub fn windows(home_dir: Option<PathBuf>) -> Self {
-        Self {
-            common_dir_names: COMMON_DIR_NAMES,
-            os_dir_names: WINDOWS_EXTRA_DIR_NAMES,
-            dir_suffixes: &[],
-            home_dir_names: WINDOWS_HOME_DIR_NAMES,
-            root_dir_names: WINDOWS_ROOT_DIR_NAMES,
-            file_names: WINDOWS_FILE_NAMES,
-            skip_hidden_dirs_at_home_or_root: true,
-            case_insensitive_names: true,
-            home_dir,
-        }
-    }
-
-    pub fn unix_generic(home_dir: Option<PathBuf>) -> Self {
-        Self {
-            common_dir_names: COMMON_DIR_NAMES,
-            os_dir_names: LINUX_EXTRA_DIR_NAMES,
-            dir_suffixes: &[],
-            home_dir_names: &[],
-            root_dir_names: LINUX_ROOT_DIR_NAMES,
-            file_names: &[],
-            skip_hidden_dirs_at_home_or_root: true,
-            case_insensitive_names: false,
-            home_dir,
-        }
+    pub fn new(tables: &'static IgnoreTables, home_dir: Option<PathBuf>) -> Self {
+        Self { tables, home_dir }
     }
 
     #[inline]
     fn name_matches(&self, candidate: &str, rule: &str) -> bool {
-        if self.case_insensitive_names {
+        if self.tables.case_insensitive_names {
             candidate.eq_ignore_ascii_case(rule)
         } else {
             candidate == rule
@@ -257,17 +242,18 @@ impl IgnoreRules {
     /// Return true if subdirectory `name` inside `parent_dir` should be pruned.
     pub fn should_skip_dir(&self, parent_dir: &Path, name: &str) -> bool {
         if self
+            .tables
             .common_dir_names
             .iter()
             .any(|&r| self.name_matches(name, r))
-            || self.os_dir_names.iter().any(|&r| self.name_matches(name, r))
+            || self.tables.os_dir_names.iter().any(|&r| self.name_matches(name, r))
         {
             return true;
         }
 
-        if !self.dir_suffixes.is_empty() {
+        if !self.tables.dir_suffixes.is_empty() {
             let nb = name.as_bytes();
-            for &suf in self.dir_suffixes {
+            for &suf in self.tables.dir_suffixes {
                 let sb = suf.as_bytes();
                 if nb.len() > sb.len() && nb[nb.len() - sb.len()..].eq_ignore_ascii_case(sb) {
                     return true;
@@ -278,6 +264,7 @@ impl IgnoreRules {
         let in_home = self.is_home_dir(parent_dir);
         if in_home
             && self
+                .tables
                 .home_dir_names
                 .iter()
                 .any(|&r| self.name_matches(name, r))
@@ -288,6 +275,7 @@ impl IgnoreRules {
         let in_root = Self::is_fs_root(parent_dir);
         if in_root
             && self
+                .tables
                 .root_dir_names
                 .iter()
                 .any(|&r| self.name_matches(name, r))
@@ -295,7 +283,7 @@ impl IgnoreRules {
             return true;
         }
 
-        if self.skip_hidden_dirs_at_home_or_root && (in_home || in_root) && name.starts_with('.') {
+        if self.tables.skip_hidden_dirs_at_home_or_root && (in_home || in_root) && name.starts_with('.') {
             return true;
         }
 
@@ -309,16 +297,8 @@ impl IgnoreRules {
         if self.name_matches(name, ".git") {
             return true;
         }
-        self.file_names.iter().any(|&r| self.name_matches(name, r))
+        self.tables.file_names.iter().any(|&r| self.name_matches(name, r))
     }
-}
-
-fn detect_home_dir() -> Option<PathBuf> {
-    let raw = std::env::var_os("HOME")
-        .or_else(|| std::env::var_os("USERPROFILE"))
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)?;
-    Some(std::fs::canonicalize(&raw).unwrap_or(raw))
 }
 
 // ============================================================================
@@ -816,7 +796,7 @@ mod tests {
     #[test]
     fn platform_ignore_rules_scope_home_and_os_vaults_cleanly() {
         let home = PathBuf::from("/mock_home/alice");
-        let mac = IgnoreRules::macos(Some(home.clone()));
+        let mac = IgnoreRules::new(&IgnoreTables::MACOS, Some(home.clone()));
         // Skips OS vaults and hidden toolchains directly inside `$HOME`.
         assert!(mac.should_skip_dir(&home, "Library"));
         assert!(mac.should_skip_dir(&home, "Pictures"));
@@ -844,14 +824,14 @@ mod tests {
         assert!(mac.should_skip_dir(Path::new("/"), "Volumes"));
 
         // Linux rules.
-        let lin = IgnoreRules::linux(Some(PathBuf::from("/home/alice")));
+        let lin = IgnoreRules::new(&IgnoreTables::LINUX, Some(PathBuf::from("/home/alice")));
         assert!(lin.should_skip_dir(Path::new("/"), "proc"));
         assert!(lin.should_skip_dir(Path::new("/"), "sys"));
         assert!(lin.should_skip_dir(Path::new("/home/alice"), "snap"));
         assert!(lin.should_skip_file(".directory"));
 
         // Windows rules (case-insensitive).
-        let win = IgnoreRules::windows(Some(PathBuf::from("C:\\MockUsers\\Alice")));
+        let win = IgnoreRules::new(&IgnoreTables::WINDOWS, Some(PathBuf::from("C:\\MockUsers\\Alice")));
         assert!(win.should_skip_dir(Path::new("C:\\MockUsers\\Alice"), "appdata"));
         assert!(win.should_skip_dir(Path::new("C:\\"), "windows"));
         assert!(win.should_skip_file("thumbs.db"));
@@ -935,14 +915,14 @@ mod tests {
         assert!(is_gitignored(&layers, "local_tmp", "local_tmp", true));
 
         // Submodule / worktree `.git` pointer file is skipped by `should_skip_file`.
-        let rules = IgnoreRules::macos(None);
+        let rules = IgnoreRules::new(&IgnoreTables::MACOS, None);
         assert!(rules.should_skip_file(".git"));
     }
 
     #[test]
     fn audit_regressions_non_ascii_dirs_double_star_and_char_globs() {
         // Non-ASCII directory names whose byte length >= `.app`/`.bundle` must never panic.
-        let mac = IgnoreRules::macos(None);
+        let mac = IgnoreRules::new(&IgnoreTables::MACOS, None);
         let proj = Path::new("/proj");
         for name in ["über", "日本語", "📁docs", "café", "a.app"] {
             let skipped = mac.should_skip_dir(proj, name);

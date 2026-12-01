@@ -6,67 +6,8 @@ use std::time::Instant;
 
 use editor_app::EditorApp;
 use editor_core::{Document, SearchOptions};
-use editor_platform::{BuiltinBitmapRasterizer, HeadlessHost, StdFileSystem};
-
-#[cfg(target_os = "macos")]
-fn phys_footprint_mb() -> f64 {
-    #[repr(C)]
-    struct TaskVmInfo {
-        virtual_size: u64,
-        region_count: i32,
-        page_size: i32,
-        resident_size: u64,
-        resident_size_peak: u64,
-        device: u64,
-        device_peak: u64,
-        internal: u64,
-        internal_peak: u64,
-        external: u64,
-        external_peak: u64,
-        reusable: u64,
-        reusable_peak: u64,
-        purgeable_volatile_pmap: u64,
-        purgeable_volatile_resident: u64,
-        purgeable_volatile_virtual: u64,
-        compressed: u64,
-        compressed_peak: u64,
-        compressed_lifetime: u64,
-        phys_footprint: u64,
-        min_address: u64,
-        max_address: u64,
-        _pad: [u64; 16],
-    }
-    extern "C" {
-        static mach_task_self_: u32;
-        fn task_info(
-            target_task: u32,
-            flavor: i32,
-            task_info_out: *mut i32,
-            task_info_outCnt: *mut u32,
-        ) -> i32;
-    }
-    const TASK_VM_INFO: i32 = 22;
-    let mut info: TaskVmInfo = unsafe { std::mem::zeroed() };
-    let mut count = (std::mem::size_of::<TaskVmInfo>() / std::mem::size_of::<i32>()) as u32;
-    let kr = unsafe {
-        task_info(
-            mach_task_self_,
-            TASK_VM_INFO,
-            (&mut info as *mut TaskVmInfo) as *mut i32,
-            &mut count,
-        )
-    };
-    if kr == 0 {
-        info.phys_footprint as f64 / 1_048_576.0
-    } else {
-        0.0
-    }
-}
-
-#[cfg(not(target_os = "macos"))]
-fn phys_footprint_mb() -> f64 {
-    0.0
-}
+use editor_os::{process_memory_footprint_bytes, StdFileSystem};
+use editor_platform::{BuiltinBitmapRasterizer, HeadlessHost};
 
 fn main() {
     // 1. Create a 50 MB temporary text file (~1,000,000 lines).
@@ -370,7 +311,7 @@ fn main() {
     println!("Syntax lex (17 langs):    {:.1} MB/s ({:.0} ns/line, {} spans)", syn_mb_s, syn_ns_line, total_lex_spans);
     println!("Syntax 1M-line jump:      {} us ({:.3} ms)", jump_us, jump_us as f64 / 1000.0);
     println!("Syntax incremental edit:  {} us ({:.3} ms)", inc_us, inc_us as f64 / 1000.0);
-    println!("macOS phys_footprint:     {:.2} MB (after 60 MB + 10 MB + 5k files + Retina FB)", phys_footprint_mb());
+    println!("Process memory footprint: {:.2} MB (after 60 MB + 10 MB + 5k files + Retina FB)", process_memory_footprint_bytes().unwrap_or(0) as f64 / 1_048_576.0);
 
     let _ = std::fs::remove_file(&tmp);
     let _ = PathBuf::from("done");

@@ -5,9 +5,6 @@
 //! matching macOS `IOSurface` `'BGRA'`, Windows `DIB` BGRA, and Wayland/X11 `ARGB8888`
 //! with ZERO per-frame byte swapping.
 
-use std::io;
-use std::path::Path;
-
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct PixelRect {
     pub x: i32,
@@ -239,13 +236,6 @@ impl Framebuffer {
         self.pixels[(y as usize) * (self.width as usize) + (x as usize)]
     }
 
-    #[inline]
-    pub fn as_bgra_bytes(&self) -> &[u8] {
-        unsafe {
-            std::slice::from_raw_parts(self.pixels.as_ptr() as *const u8, self.pixels.len() * 4)
-        }
-    }
-
     /// Encode this framebuffer to a compact, valid PNG byte stream (pure Rust, zero dependencies).
     /// Uses PNG Sub filter + pure-Rust fixed-Huffman LZ77 DEFLATE (~20x–80x smaller than raw!).
     pub fn encode_png(&self) -> Vec<u8> {
@@ -288,10 +278,6 @@ impl Framebuffer {
         write_png_chunk(&mut out, b"IDAT", &zlib);
         write_png_chunk(&mut out, b"IEND", &[]);
         out
-    }
-
-    pub fn save_png(&self, path: &Path) -> io::Result<()> {
-        std::fs::write(path, self.encode_png())
     }
 }
 

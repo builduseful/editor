@@ -1,7 +1,7 @@
-// Minimal macOS platform adapter (~420 lines):
-// 1. CoreText single-glyph rasterizer (called ONLY on atlas cache misses)
-// 2. Thin NSWindow + CALayer BGRA8 framebuffer presenter + raw event forwarder
-// 3. NSPasteboard clipboard, native Open/Save/Confirm dialogs, APFS clonefile
+// macOS platform adapter: native UI toolkit glue only.
+// - CoreText single-glyph rasterizer (called ONLY on atlas cache misses)
+// - NSWindow + IOSurface BGRA8 presenter and raw event forwarder
+// - NSPasteboard clipboard, native Open/Save panels, FSEvents
 
 #import <AppKit/AppKit.h>
 #import <CoreGraphics/CoreGraphics.h>
@@ -13,15 +13,6 @@
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/clonefile.h>
-
-// ============================================================================
-// 1. APFS CoW clonefile
-// ============================================================================
-
-int mac_clone_file(const char* src, const char* dst) {
-    return clonefile(src, dst, 0);
-}
 
 // ============================================================================
 // 2. CoreText Single-Cluster Glyph Rasterizer
@@ -295,16 +286,6 @@ char* mac_pref_get(const char* key) {
     }
 }
 
-void mac_pref_set(const char* key, const char* val) {
-    if (!key || !val) return;
-    @autoreleasepool {
-        NSString* k = [NSString stringWithUTF8String:key];
-        NSString* v = [NSString stringWithUTF8String:val];
-        if (!k || !v) return;
-        [[NSUserDefaults standardUserDefaults] setObject:v forKey:k];
-    }
-}
-
 char* mac_open_file_dialog(int choose_dir) {
     @autoreleasepool {
         NSOpenPanel* panel = [NSOpenPanel openPanel];
@@ -341,57 +322,7 @@ char* mac_save_file_dialog(const char* default_name) {
 }
 
 // Returns 0=Save, 1=Discard, 2=Cancel
-int mac_confirm_discard(const char* file_name) {
-    @autoreleasepool {
-        NSAlert* alert = [[NSAlert alloc] init];
-        alert.alertStyle = NSAlertStyleWarning;
-        NSString* name = file_name ? [NSString stringWithUTF8String:file_name] : nil;
-        if (!name) name = @"Untitled";
-        alert.messageText = [NSString stringWithFormat:@"Save changes to \"%@\"?", name];
-        alert.informativeText = @"Your changes will be lost if you do not save them.";
-        [alert addButtonWithTitle:@"Save"];
-        [alert addButtonWithTitle:@"Don't Save"];
-        [alert addButtonWithTitle:@"Cancel"];
-        NSModalResponse resp = [alert runModal];
-        if (resp == NSAlertFirstButtonReturn) return 0;
-        if (resp == NSAlertSecondButtonReturn) return 1;
-        return 2;
-    }
-}
-
-// Reveal a file or directory in Finder, selecting the item. Returns 1 on success, 0 on error.
-int mac_reveal_in_finder(const char* path) {
-    if (!path || !*path) return 0;
-    @autoreleasepool {
-        NSString* s = [NSString stringWithUTF8String:path];
-        if (!s) return 0;
-        NSFileManager* fm = [NSFileManager defaultManager];
-        if (![fm fileExistsAtPath:s] && [fm attributesOfItemAtPath:s error:nil] == nil) {
-            return 0;
-        }
-        NSURL* url = [NSURL fileURLWithPath:s];
-        if (!url) return 0;
-        [[NSWorkspace sharedWorkspace] activateFileViewerSelectingURLs:@[url]];
-        return 1;
-    }
-}
-
 // Open a validated http(s):// URL in the user's default browser. Returns 1 on success, 0 on error.
-int mac_open_url(const char* url_cstr) {
-    if (!url_cstr || !*url_cstr) return 0;
-    @autoreleasepool {
-        NSString* s = [NSString stringWithUTF8String:url_cstr];
-        if (!s) return 0;
-        NSURL* url = [NSURL URLWithString:s];
-        if (!url) return 0;
-        NSString* scheme = [[url scheme] lowercaseString];
-        if (![scheme isEqualToString:@"https"] && ![scheme isEqualToString:@"http"]) {
-            return 0;
-        }
-        return [[NSWorkspace sharedWorkspace] openURL:url] ? 1 : 0;
-    }
-}
-
 // ============================================================================
 // 4. Minimal NSWindow + CALayer BGRA8 Framebuffer Presenter
 // ============================================================================
@@ -426,16 +357,25 @@ typedef struct {
                    const uint8_t* key_utf8, size_t key_len,
                    const uint8_t* text_utf8, size_t text_len);
     void (*on_mouse)(void* ud, uint32_t kind, float x, float y, uint8_t button, uint8_t clicks, uint32_t mods);
-    void (*on_scroll)(void* ud, float dx, float dy, float x, float y, uint32_t mods);
+    // `lines` = 1: deltas are whole lines (non-precise wheels); 0: backing pixels.
+    void (*on_scroll)(void* ud, float dx, float dy, float x, float y, uint32_t mods,
+                      uint32_t lines);
     void (*on_focus)(void* ud, uint32_t focused);
     void (*on_theme)(void* ud, uint32_t is_dark);
     void (*on_open_path)(void* ud, const char* path);
     void (*on_fs_changed)(void* ud, const char* const* paths, size_t count);
     void (*on_drag)(void* ud, uint32_t phase, float x, float y, const char* path);
-    void (*on_command)(void* ud, uint32_t cmd_id);
+    // A menu item (tag from `mac_set_menu`) was chosen with the mouse or menu navigation.
+    void (*on_command)(void* ud, uint32_t tag);
+    // The window's close button was pressed (Rust decides whether and how to close).
+    void (*on_close_request)(void* ud);
+    // Rust calls `mac_set_menu` from here.
+    void (*on_build_menu)(void* ud);
     void (*on_will_terminate)(void* ud);
-    void (*on_trim_caches)(void* ud);
-    int (*on_tick)(void* ud, uint64_t now_ms);
+    // Window shown (1) or hidden / minimized / closed (0).
+    void (*on_visibility)(void* ud, uint32_t visible);
+    // The one-shot wakeup timer fired, or `mac_wake_main_loop` was called.
+    void (*on_wake)(void* ud);
     // Zero-copy swapchain render: Rust paints directly into a free back-buffer IOSurface
     // with buffer-age damage tracking (zero duplicate CPU framebuffer, zero tearing/flicker).
     int (*on_needs_render)(void* ud, int force, uint32_t* out_w, uint32_t* out_h, float* out_scale);
@@ -459,10 +399,6 @@ static uint32_t encode_mods(NSEventModifierFlags f) {
     if (f & NSEventModifierFlagOption) m |= 4;
     if (f & NSEventModifierFlagCommand) m |= 8;
     return m;
-}
-
-static uint64_t monotonic_ms(void) {
-    return (uint64_t)([[NSProcessInfo processInfo] systemUptime] * 1000.0);
 }
 
 static uint32_t detect_is_dark(NSAppearance* appearance) {
@@ -910,11 +846,8 @@ static void safe_release_surface(IOSurfaceRef surf) {
     return NSMakePoint(pt.x * scale, pt.y * scale);
 }
 
-static void mac_ensure_blink_timer(void);
-
 - (void)keyDown:(NSEvent*)event {
     if (!self.cb.on_key) return;
-    mac_ensure_blink_timer();
     NSString* rawKey = event.charactersIgnoringModifiers;
     const char* key_utf8 = rawKey ? [rawKey UTF8String] : "";
     size_t key_len = key_utf8 ? strlen(key_utf8) : 0;
@@ -930,7 +863,6 @@ static void mac_ensure_blink_timer(void);
 
 - (void)mouseDown:(NSEvent*)event {
     [self.window makeFirstResponder:self];
-    mac_ensure_blink_timer();
     NSPoint p = [self pixelPointFromEvent:event];
     NSEventModifierFlags flags = event.modifierFlags;
     BOOL ctrlSecondary = (flags & NSEventModifierFlagControl) &&
@@ -944,7 +876,6 @@ static void mac_ensure_blink_timer(void);
 
 - (void)rightMouseDown:(NSEvent*)event {
     [self.window makeFirstResponder:self];
-    mac_ensure_blink_timer();
     NSPoint p = [self pixelPointFromEvent:event];
     self.cb.on_mouse(self.cb.userdata, 0, (float)p.x, (float)p.y, 1,
                      (uint8_t)MIN(event.clickCount, 3), encode_mods(event.modifierFlags));
@@ -981,14 +912,14 @@ static void mac_ensure_blink_timer(void);
 }
 
 - (void)scrollWheel:(NSEvent*)event {
-    mac_ensure_blink_timer();
     NSPoint p = [self pixelPointFromEvent:event];
+    BOOL precise = event.hasPreciseScrollingDeltas;
     CGFloat scale = self.window.backingScaleFactor > 0 ? self.window.backingScaleFactor : 1.0;
-    CGFloat mult = event.hasPreciseScrollingDeltas ? scale : 18.0 * scale;
+    CGFloat mult = precise ? scale : 1.0;
     float dx = (float)(-event.scrollingDeltaX * mult);
     float dy = (float)(-event.scrollingDeltaY * mult);
     self.cb.on_scroll(self.cb.userdata, dx, dy, (float)p.x, (float)p.y,
-                      encode_mods(event.modifierFlags));
+                      encode_mods(event.modifierFlags), precise ? 0 : 1);
 }
 
 @end
@@ -996,42 +927,7 @@ static void mac_ensure_blink_timer(void);
 static NSWindow* g_window = nil;
 static EditorSurfaceView* g_view = nil;
 static FSEventStreamRef g_fs_stream = NULL;
-static NSString* g_watched_dir = nil;
-static NSString* g_watched_extra_dir = nil;
-static char g_watched_extra_dir_cstr[4096] = {0};
-
-static BOOL is_interesting_git_meta(const char* p) {
-    size_t len = strlen(p);
-    if (len >= 5 && strcmp(p + len - 5, "/HEAD") == 0) return YES;
-    if (len >= 6 && strcmp(p + len - 6, "/index") == 0) return YES;
-    if (len >= 11 && strcmp(p + len - 11, "/MERGE_HEAD") == 0) return YES;
-    if (len >= 17 && strcmp(p + len - 17, "/CHERRY_PICK_HEAD") == 0) return YES;
-    if (len >= 12 && strcmp(p + len - 12, "/packed-refs") == 0) return YES;
-    if (strstr(p, "/refs/heads/") != NULL || strstr(p, "/refs/remotes/") != NULL) return YES;
-    return NO;
-}
-
-static BOOL is_noisy_fs_path(const char* p) {
-    if (!p || p[0] == '\0') return YES;
-    if (strstr(p, "/.git/") != NULL) {
-        return !is_interesting_git_meta(p);
-    }
-    if (g_watched_extra_dir_cstr[0] != '\0') {
-        size_t glen = strlen(g_watched_extra_dir_cstr);
-        if (strncmp(p, g_watched_extra_dir_cstr, glen) == 0 &&
-            (p[glen] == '/' || p[glen] == '\0')) {
-            return !is_interesting_git_meta(p);
-        }
-    }
-    if (strstr(p, "/target/") != NULL ||
-        strstr(p, "/node_modules/") != NULL || strstr(p, "/.DS_Store") != NULL ||
-        strstr(p, ".editor.lock") != NULL || strstr(p, ".editor-tmp-") != NULL ||
-        strstr(p, ".editor-cow-") != NULL || strstr(p, ".editor-tail-") != NULL) {
-        return YES;
-    }
-    return NO;
-}
-
+static NSArray<NSString*>* g_watch_paths = nil;
 static void stop_fs_watcher_stream(void) {
     if (g_fs_stream) {
         FSEventStreamStop(g_fs_stream);
@@ -1134,12 +1030,11 @@ static BOOL window_is_fullscreen(NSWindow* win) {
 
 @interface EditorAppDelegate : NSObject <NSApplicationDelegate, NSWindowDelegate>
 @property (nonatomic) MacCallbacks cb;
-@property (nonatomic, strong) NSTimer* timer;
+@property (nonatomic, strong) NSTimer* wakeTimer;
 @property (nonatomic) NSRect lastNormalFrame;
 @property (nonatomic) BOOL hasNormalFrame;
 @property (nonatomic) BOOL smokeMode;
-- (void)startBlinkTimer;
-- (void)stopBlinkTimer;
+- (void)scheduleWakeup:(int64_t)delayMs;
 - (void)showWindow;
 - (void)persistWindowGeometryNow;
 - (void)recoverWindowFrameIfOffscreen;
@@ -1157,7 +1052,6 @@ static void fsevents_callback(
 ) {
     (void)streamRef;
     (void)clientCallBackInfo;
-    (void)eventFlags;
     (void)eventIds;
     if (!g_delegate || !g_delegate.cb.on_fs_changed || numEvents == 0) return;
 
@@ -1168,39 +1062,40 @@ static void fsevents_callback(
         if (numEvents > nsCount) numEvents = nsCount;
         if (numEvents == 0) return;
 
-        // Filter noisy VCS/build/lock paths BEFORE crossing FFI or waking Rust.
-        size_t cap = numEvents < 256 ? numEvents : 256;
-        const char** filtered = (const char**)calloc(cap, sizeof(const char*));
-        if (!filtered) return;
+        // Classification (VCS internals, build dirs, editor temps) is portable policy in Rust.
+        // Overflow or kernel-dropped events become an empty list: "reconcile everything".
+        const size_t cap = 256;
+        const FSEventStreamEventFlags rescan = kFSEventStreamEventFlagMustScanSubDirs |
+                                               kFSEventStreamEventFlagUserDropped |
+                                               kFSEventStreamEventFlagKernelDropped |
+                                               kFSEventStreamEventFlagRootChanged;
+        BOOL reconcile = numEvents > cap;
+        for (size_t i = 0; i < numEvents && !reconcile; i++) {
+            if (eventFlags[i] & rescan) reconcile = YES;
+        }
+        if (reconcile) {
+            g_delegate.cb.on_fs_changed(g_delegate.cb.userdata, NULL, 0);
+            return;
+        }
+        const char* paths[256];
         size_t out_n = 0;
-        for (size_t i = 0; i < numEvents && out_n < cap; i++) {
+        for (size_t i = 0; i < numEvents; i++) {
             id item = nsPaths[i];
             if (![item isKindOfClass:[NSString class]]) continue;
             const char* utf8 = [(NSString*)item UTF8String];
-            if (!is_noisy_fs_path(utf8)) {
-                filtered[out_n++] = utf8;
+            if (utf8 && utf8[0] != '\0') {
+                paths[out_n++] = utf8;
             }
         }
         if (out_n > 0) {
-            g_delegate.cb.on_fs_changed(g_delegate.cb.userdata, filtered, out_n);
+            g_delegate.cb.on_fs_changed(g_delegate.cb.userdata, paths, out_n);
         }
-        free(filtered);
     }
 }
 
-static void start_fs_watcher_stream_if_needed(void) {
+static void start_fs_watcher_stream(void) {
     stop_fs_watcher_stream();
-    if (!g_delegate) return;
-    if (g_window && !g_window.visible) return;
-
-    NSMutableArray* paths = [NSMutableArray arrayWithCapacity:2];
-    if (g_watched_dir && g_watched_dir.length > 0) {
-        [paths addObject:g_watched_dir];
-    }
-    if (g_watched_extra_dir && g_watched_extra_dir.length > 0 &&
-        (!g_watched_dir || ![g_watched_extra_dir isEqualToString:g_watched_dir])) {
-        [paths addObject:g_watched_extra_dir];
-    }
+    NSArray<NSString*>* paths = g_watch_paths;
     if (paths.count == 0) return;
 
     FSEventStreamContext ctx = {0, NULL, NULL, NULL, NULL};
@@ -1225,48 +1120,27 @@ static void start_fs_watcher_stream_if_needed(void) {
     }
 }
 
-void mac_watch_directory(const char* dir_path) {
+// Replace the watched set (Rust decides what and when; empty stops watching).
+void mac_watch(const char* const* paths, size_t count) {
     @autoreleasepool {
-        if (!dir_path || dir_path[0] == '\0') {
-            if (!g_watched_dir) return;
-            g_watched_dir = nil;
-            start_fs_watcher_stream_if_needed();
-            return;
+        NSMutableArray<NSString*>* next = [NSMutableArray arrayWithCapacity:count];
+        for (size_t i = 0; i < count; i++) {
+            NSString* p = paths[i] ? [NSString stringWithUTF8String:paths[i]] : nil;
+            if (p.length > 0) [next addObject:p];
         }
-        NSString* next = [NSString stringWithUTF8String:dir_path];
-        if (!next) return;
-        if (g_watched_dir && [g_watched_dir isEqualToString:next] && g_fs_stream != NULL) {
-            return;
-        }
-        g_watched_dir = next;
-        start_fs_watcher_stream_if_needed();
+        g_watch_paths = next;
+        start_fs_watcher_stream();
     }
 }
 
-void mac_watch_extra_directory(const char* dir_path) {
-    @autoreleasepool {
-        if (!dir_path || dir_path[0] == '\0') {
-            if (!g_watched_extra_dir) return;
-            g_watched_extra_dir = nil;
-            g_watched_extra_dir_cstr[0] = '\0';
-            start_fs_watcher_stream_if_needed();
-            return;
+// Visibility changes reach Rust asynchronously: some originate inside a Rust callback
+// (closing the window), which must not be re-entered.
+static void notify_visibility(uint32_t visible) {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (g_delegate && g_delegate.cb.on_visibility && g_delegate.cb.userdata) {
+            g_delegate.cb.on_visibility(g_delegate.cb.userdata, visible);
         }
-        NSString* next = [NSString stringWithUTF8String:dir_path];
-        if (!next) return;
-        if (g_watched_extra_dir && [g_watched_extra_dir isEqualToString:next] && g_fs_stream != NULL) {
-            return;
-        }
-        g_watched_extra_dir = next;
-        snprintf(g_watched_extra_dir_cstr, sizeof(g_watched_extra_dir_cstr), "%s", dir_path);
-        start_fs_watcher_stream_if_needed();
-    }
-}
-
-static void mac_ensure_blink_timer(void) {
-    if (g_delegate && g_window && g_window.visible && g_window.isKeyWindow) {
-        [g_delegate startBlinkTimer];
-    }
+    });
 }
 
 void mac_close_window(void) {
@@ -1274,12 +1148,11 @@ void mac_close_window(void) {
     // with 0.00% idle CPU, zero kernel FS wakeups, and zero retained IOSurface GPU buffers.
     if (g_delegate) {
         [g_delegate persistWindowGeometryNow];
-        [g_delegate stopBlinkTimer];
     }
-    stop_fs_watcher_stream();
     if (g_window) {
         [g_window orderOut:nil];
     }
+    notify_visibility(0);
     if (g_view) {
         [g_view releaseAllSlotsAndClearLayer];
     }
@@ -1304,7 +1177,9 @@ void mac_activate_app(void) {
 
 - (void)applicationDidFinishLaunching:(NSNotification*)note {
     (void)note;
-    [self buildMenus];
+    if (self.cb.on_build_menu) {
+        self.cb.on_build_menu(self.cb.userdata);
+    }
 
     NSWindowStyleMask style = NSWindowStyleMaskTitled | NSWindowStyleMaskClosable |
                               NSWindowStyleMaskMiniaturizable | NSWindowStyleMaskResizable;
@@ -1371,9 +1246,6 @@ void mac_activate_app(void) {
     if (hasResolved && resolved.mode == 2) {
         [g_window toggleFullScreen:nil];
     }
-
-    [self startBlinkTimer];
-    start_fs_watcher_stream_if_needed();
 }
 
 - (MacWindowPlacement)captureCurrentPlacement {
@@ -1473,45 +1345,39 @@ void mac_activate_app(void) {
     [self recoverWindowFrameIfOffscreen];
 }
 
-- (void)startBlinkTimer {
-    if (self.timer) return;
-    // Quiet 530ms caret-blink timer (paused completely while unfocused -> 0.00% idle CPU!).
-    self.timer = [NSTimer scheduledTimerWithTimeInterval:0.53
-                                                  target:self
-                                                selector:@selector(onTick:)
-                                                userInfo:nil
-                                                 repeats:YES];
-    self.timer.tolerance = 0.05;
-}
-
-- (void)stopBlinkTimer {
-    if (self.timer) {
-        [self.timer invalidate];
-        self.timer = nil;
+// One one-shot timer, armed by Rust to `EditorApp::next_wakeup_ms()` (negative = cancel).
+// Nothing repeats: an idle, unfocused or hidden editor schedules nothing (zero idle CPU).
+- (void)scheduleWakeup:(int64_t)delayMs {
+    if (self.wakeTimer) {
+        [self.wakeTimer invalidate];
+        self.wakeTimer = nil;
     }
+    if (delayMs < 0) return;
+    NSTimeInterval secs = (NSTimeInterval)delayMs / 1000.0;
+    self.wakeTimer = [NSTimer scheduledTimerWithTimeInterval:secs
+                                                      target:self
+                                                    selector:@selector(onWake:)
+                                                    userInfo:nil
+                                                     repeats:NO];
+    self.wakeTimer.tolerance = MIN(0.05, secs * 0.1);
 }
 
-- (void)onTick:(NSTimer*)t {
-    (void)t;
-    if (self.cb.on_tick) {
-        int keep = self.cb.on_tick(self.cb.userdata, monotonic_ms());
-        if (keep) {
-            [self startBlinkTimer];
-        } else {
-            [self stopBlinkTimer];
-        }
+- (void)onWake:(NSTimer*)t {
+    if (t && t == self.wakeTimer) {
+        self.wakeTimer = nil;
+    }
+    if (self.cb.on_wake && self.cb.userdata) {
+        self.cb.on_wake(self.cb.userdata);
     }
 }
 
 - (void)windowDidBecomeKey:(NSNotification*)note {
     (void)note;
-    [self startBlinkTimer];
     if (self.cb.on_focus) self.cb.on_focus(self.cb.userdata, 1);
 }
 
 - (void)windowDidResignKey:(NSNotification*)note {
     (void)note;
-    [self stopBlinkTimer];
     [self persistWindowGeometryNow];
     if (self.cb.on_focus) self.cb.on_focus(self.cb.userdata, 0);
     if (g_view) [g_view reclaimSpareSurfaces];
@@ -1534,12 +1400,7 @@ void mac_activate_app(void) {
             [g_view scheduleRedraw];
             [g_view displayIfNeeded];
         }
-        if (self.smokeMode) return;
-        [self startBlinkTimer];
-        start_fs_watcher_stream_if_needed();
-        if (self.cb.on_fs_changed) {
-            self.cb.on_fs_changed(self.cb.userdata, NULL, 0);
-        }
+        notify_visibility(1);
     } else if (!self.smokeMode) {
         [g_window makeKeyAndOrderFront:nil];
     }
@@ -1548,8 +1409,8 @@ void mac_activate_app(void) {
 - (BOOL)windowShouldClose:(NSWindow*)sender {
     (void)sender;
     // Route red close button through Rust's portable dirty-buffer guard & `request_close_window()`.
-    if (self.cb.on_command) {
-        self.cb.on_command(self.cb.userdata, 46); // AppCommand::CloseWindow
+    if (self.cb.on_close_request) {
+        self.cb.on_close_request(self.cb.userdata);
     }
     return NO;
 }
@@ -1590,7 +1451,7 @@ void mac_activate_app(void) {
     (void)note;
     [self persistWindowGeometryNow];
     stop_fs_watcher_stream();
-    [self stopBlinkTimer];
+    [self scheduleWakeup:-1];
     if (self.cb.on_will_terminate && self.cb.userdata) {
         self.cb.on_will_terminate(self.cb.userdata);
     }
@@ -1613,14 +1474,10 @@ void mac_activate_app(void) {
 
 - (void)applicationDidHide:(NSNotification*)note {
     (void)note;
-    [self stopBlinkTimer];
-    stop_fs_watcher_stream();
     if (g_view) {
         [g_view releaseAllSlotsAndClearLayer];
     }
-    if (self.cb.on_trim_caches && self.cb.userdata) {
-        self.cb.on_trim_caches(self.cb.userdata);
-    }
+    notify_visibility(0);
 }
 
 - (void)applicationDidUnhide:(NSNotification*)note {
@@ -1631,28 +1488,16 @@ void mac_activate_app(void) {
             [g_view scheduleRedraw];
             [g_view displayIfNeeded];
         }
-        if (!self.smokeMode) {
-            if (g_window.isKeyWindow) {
-                [self startBlinkTimer];
-            }
-            start_fs_watcher_stream_if_needed();
-            if (self.cb.on_fs_changed && self.cb.userdata) {
-                self.cb.on_fs_changed(self.cb.userdata, NULL, 0);
-            }
-        }
+        notify_visibility(1);
     }
 }
 
 - (void)windowDidMiniaturize:(NSNotification*)note {
     (void)note;
-    [self stopBlinkTimer];
-    stop_fs_watcher_stream();
     if (g_view) {
         [g_view releaseAllSlotsAndClearLayer];
     }
-    if (self.cb.on_trim_caches && self.cb.userdata) {
-        self.cb.on_trim_caches(self.cb.userdata);
-    }
+    notify_visibility(0);
 }
 
 - (void)windowDidDeminiaturize:(NSNotification*)note {
@@ -1663,185 +1508,132 @@ void mac_activate_app(void) {
         [g_view scheduleRedraw];
         [g_view displayIfNeeded];
     }
-    if (!self.smokeMode) {
-        if (g_window && g_window.isKeyWindow) {
-            [self startBlinkTimer];
-        }
-        start_fs_watcher_stream_if_needed();
-        if (self.cb.on_fs_changed && self.cb.userdata) {
-            self.cb.on_fs_changed(self.cb.userdata, NULL, 0);
-        }
-    }
+    notify_visibility(1);
 }
 
 - (void)dispatchMenuCommand:(NSMenuItem*)item {
-    NSInteger tag = item.tag;
-    // If the window was hidden in the Dock and the user triggers New / Open from the menu bar, show it!
-    if (g_window && !g_window.visible && (tag == 0 || tag == 1 || tag == 2 || tag == 37)) {
-        [self showWindow];
+    // Triggered by its shortcut: hand the key press to the portable keymap, which resolves it
+    // in context (e.g. ⌘C in a find field copies the field, not the document). Menu
+    // navigation (unmodified Return) and mouse clicks run the item's command.
+    NSEvent* ev = NSApp.currentEvent;
+    NSEventModifierFlags chordMods =
+        NSEventModifierFlagCommand | NSEventModifierFlagControl | NSEventModifierFlagOption;
+    if (ev.type == NSEventTypeKeyDown && item.keyEquivalent.length > 0 &&
+        (ev.modifierFlags & chordMods) != 0 && g_view) {
+        [g_view keyDown:ev];
+        return;
     }
-    mac_ensure_blink_timer();
     if (self.cb.on_command) {
-        self.cb.on_command(self.cb.userdata, (uint32_t)tag);
+        self.cb.on_command(self.cb.userdata, (uint32_t)item.tag);
     }
-}
-
-- (NSMenuItem*)menuItem:(NSString*)title key:(NSString*)key tag:(NSInteger)tag
-                   mods:(NSEventModifierFlags)mods {
-    NSMenuItem* it = [[NSMenuItem alloc] initWithTitle:title
-                                                action:@selector(dispatchMenuCommand:)
-                                         keyEquivalent:key];
-    it.target = self;
-    it.tag = tag;
-    if (mods != 0) it.keyEquivalentModifierMask = mods;
-    return it;
-}
-
-- (void)buildMenus {
-    NSMenu* mainMenu = [[NSMenu alloc] init];
-
-    // App Menu
-    NSMenuItem* appItem = [[NSMenuItem alloc] init];
-    NSMenu* appMenu = [[NSMenu alloc] initWithTitle:@"editor"];
-    [appMenu addItemWithTitle:@"About editor"
-                       action:@selector(orderFrontStandardAboutPanel:)
-                keyEquivalent:@""];
-    [appMenu addItem:[self menuItem:@"Check for Updates…" key:@"" tag:51 mods:0]];
-    [appMenu addItem:[NSMenuItem separatorItem]];
-    [appMenu addItemWithTitle:@"Hide editor"
-                       action:@selector(hide:)
-                keyEquivalent:@"h"];
-    NSMenuItem* hideOthers = [appMenu addItemWithTitle:@"Hide Others"
-                                                action:@selector(hideOtherApplications:)
-                                         keyEquivalent:@"h"];
-    hideOthers.keyEquivalentModifierMask = NSEventModifierFlagCommand | NSEventModifierFlagOption;
-    [appMenu addItemWithTitle:@"Show All"
-                       action:@selector(unhideAllApplications:)
-                keyEquivalent:@""];
-    [appMenu addItem:[NSMenuItem separatorItem]];
-    [appMenu addItem:[self menuItem:@"Quit editor" key:@"q" tag:21 mods:NSEventModifierFlagCommand]];
-    appItem.submenu = appMenu;
-    [mainMenu addItem:appItem];
-
-    // File Menu
-    NSMenuItem* fileItem = [[NSMenuItem alloc] init];
-    NSMenu* fileMenu = [[NSMenu alloc] initWithTitle:@"File"];
-    [fileMenu addItem:[self menuItem:@"New Tab" key:@"t" tag:37 mods:NSEventModifierFlagCommand]];
-    [fileMenu addItem:[self menuItem:@"New" key:@"n" tag:0 mods:NSEventModifierFlagCommand]];
-    [fileMenu addItem:[self menuItem:@"Open…" key:@"o" tag:1 mods:NSEventModifierFlagCommand]];
-    [fileMenu addItem:[self menuItem:@"Open Folder…" key:@"o" tag:2
-                                mods:NSEventModifierFlagCommand | NSEventModifierFlagShift]];
-    [fileMenu addItem:[self menuItem:@"Quick Open…" key:@"p" tag:22 mods:NSEventModifierFlagCommand]];
-    [fileMenu addItem:[self menuItem:@"Pinned & Open Files…" key:@"e" tag:39 mods:NSEventModifierFlagCommand]];
-    [fileMenu addItem:[self menuItem:@"Pin / Unpin File" key:@"m" tag:40 mods:NSEventModifierFlagCommand]];
-    [fileMenu addItem:[NSMenuItem separatorItem]];
-    [fileMenu addItem:[self menuItem:@"Close Tab / Pane" key:@"w" tag:38 mods:NSEventModifierFlagCommand]];
-    [fileMenu addItem:[self menuItem:@"Save" key:@"s" tag:3 mods:NSEventModifierFlagCommand]];
-    [fileMenu addItem:[self menuItem:@"Save As…" key:@"s" tag:4
-                                mods:NSEventModifierFlagCommand | NSEventModifierFlagShift]];
-    [fileMenu addItem:[self menuItem:@"Reload from Disk" key:@"" tag:5 mods:0]];
-    fileItem.submenu = fileMenu;
-    [mainMenu addItem:fileItem];
-
-    // Edit Menu
-    NSMenuItem* editItem = [[NSMenuItem alloc] init];
-    NSMenu* editMenu = [[NSMenu alloc] initWithTitle:@"Edit"];
-    [editMenu addItem:[self menuItem:@"Undo" key:@"z" tag:6 mods:NSEventModifierFlagCommand]];
-    [editMenu addItem:[self menuItem:@"Redo" key:@"z" tag:7
-                                mods:NSEventModifierFlagCommand | NSEventModifierFlagShift]];
-    [editMenu addItem:[NSMenuItem separatorItem]];
-    [editMenu addItem:[self menuItem:@"Cut" key:@"x" tag:8 mods:NSEventModifierFlagCommand]];
-    [editMenu addItem:[self menuItem:@"Copy" key:@"c" tag:9 mods:NSEventModifierFlagCommand]];
-    [editMenu addItem:[self menuItem:@"Paste" key:@"v" tag:10 mods:NSEventModifierFlagCommand]];
-    [editMenu addItem:[self menuItem:@"Select All" key:@"a" tag:11 mods:NSEventModifierFlagCommand]];
-    [editMenu addItem:[self menuItem:@"Select Next Occurrence" key:@"d" tag:49 mods:NSEventModifierFlagCommand]];
-    [editMenu addItem:[NSMenuItem separatorItem]];
-    [editMenu addItem:[self menuItem:@"Toggle Line Comment" key:@"/" tag:31 mods:NSEventModifierFlagCommand]];
-    [editMenu addItem:[self menuItem:@"Duplicate Line" key:@"d" tag:32
-                                mods:NSEventModifierFlagCommand | NSEventModifierFlagShift]];
-    [editMenu addItem:[self menuItem:@"Delete Line" key:@"k" tag:33
-                                mods:NSEventModifierFlagCommand | NSEventModifierFlagShift]];
-    [editMenu addItem:[NSMenuItem separatorItem]];
-    [editMenu addItem:[self menuItem:@"Find…" key:@"f" tag:12 mods:NSEventModifierFlagCommand]];
-    [editMenu addItem:[self menuItem:@"Search in Files…" key:@"f" tag:23
-                                mods:NSEventModifierFlagCommand | NSEventModifierFlagShift]];
-    [editMenu addItem:[self menuItem:@"Replace…" key:@"f" tag:13
-                                mods:NSEventModifierFlagCommand | NSEventModifierFlagOption]];
-    [editMenu addItem:[self menuItem:@"Go to Line…" key:@"g" tag:14 mods:NSEventModifierFlagCommand]];
-    editItem.submenu = editMenu;
-    [mainMenu addItem:editItem];
-
-    // View Menu
-    NSMenuItem* viewItem = [[NSMenuItem alloc] init];
-    NSMenu* viewMenu = [[NSMenu alloc] initWithTitle:@"View"];
-    [viewMenu addItem:[self menuItem:@"Command Palette…" key:@"p" tag:48
-                                mods:NSEventModifierFlagCommand | NSEventModifierFlagShift]];
-    [viewMenu addItem:[NSMenuItem separatorItem]];
-    [viewMenu addItem:[self menuItem:@"Toggle Sidebar" key:@"b" tag:16 mods:NSEventModifierFlagCommand]];
-    [viewMenu addItem:[self menuItem:@"Focus Sidebar" key:@"e" tag:50
-                                mods:NSEventModifierFlagCommand | NSEventModifierFlagShift]];
-    [viewMenu addItem:[self menuItem:@"Move Sidebar Left / Right" key:@"b" tag:47
-                                mods:NSEventModifierFlagCommand | NSEventModifierFlagOption]];
-    [viewMenu addItem:[self menuItem:@"Toggle Word Wrap" key:@"z" tag:15 mods:NSEventModifierFlagOption]];
-    [viewMenu addItem:[self menuItem:@"Toggle Vim Mode" key:@"v" tag:26
-                                mods:NSEventModifierFlagCommand | NSEventModifierFlagShift]];
-    [viewMenu addItem:[NSMenuItem separatorItem]];
-    [viewMenu addItem:[self menuItem:@"Split Editor Right" key:@"\\" tag:24 mods:NSEventModifierFlagCommand]];
-    [viewMenu addItem:[self menuItem:@"Split Editor Down" key:@"\\" tag:34
-                                mods:NSEventModifierFlagCommand | NSEventModifierFlagOption]];
-    [viewMenu addItem:[self menuItem:@"Toggle Fullscreen Zoom" key:@"\r" tag:41
-                                mods:NSEventModifierFlagCommand | NSEventModifierFlagShift]];
-    [viewMenu addItem:[self menuItem:@"Close Active Split Pane" key:@"\\" tag:25
-                                mods:NSEventModifierFlagCommand | NSEventModifierFlagShift]];
-    [viewMenu addItem:[self menuItem:@"Swap Split Panes" key:@"\\" tag:28
-                                mods:NSEventModifierFlagCommand | NSEventModifierFlagControl]];
-    [viewMenu addItem:[NSMenuItem separatorItem]];
-    [viewMenu addItem:[self menuItem:@"Previous Tab" key:@"[" tag:42
-                                mods:NSEventModifierFlagCommand | NSEventModifierFlagShift]];
-    [viewMenu addItem:[self menuItem:@"Next Tab" key:@"]" tag:43
-                                mods:NSEventModifierFlagCommand | NSEventModifierFlagShift]];
-    [viewMenu addItem:[self menuItem:@"Switch to Previous File" key:@"\t" tag:44
-                                mods:NSEventModifierFlagControl]];
-    [viewMenu addItem:[self menuItem:@"Focus Left Pane" key:@"\uF702" tag:29
-                                mods:NSEventModifierFlagCommand | NSEventModifierFlagOption]];
-    [viewMenu addItem:[self menuItem:@"Focus Right Pane" key:@"\uF703" tag:30
-                                mods:NSEventModifierFlagCommand | NSEventModifierFlagOption]];
-    [viewMenu addItem:[self menuItem:@"Focus Upper Pane" key:@"\uF700" tag:35
-                                mods:NSEventModifierFlagCommand | NSEventModifierFlagOption]];
-    [viewMenu addItem:[self menuItem:@"Focus Lower Pane" key:@"\uF701" tag:36
-                                mods:NSEventModifierFlagCommand | NSEventModifierFlagOption]];
-    [viewMenu addItem:[NSMenuItem separatorItem]];
-    [viewMenu addItem:[self menuItem:@"Zoom In" key:@"=" tag:17 mods:NSEventModifierFlagCommand]];
-    [viewMenu addItem:[self menuItem:@"Zoom Out" key:@"-" tag:18 mods:NSEventModifierFlagCommand]];
-    [viewMenu addItem:[self menuItem:@"Reset Zoom" key:@"0" tag:19 mods:NSEventModifierFlagCommand]];
-    [viewMenu addItem:[NSMenuItem separatorItem]];
-    [viewMenu addItem:[self menuItem:@"Theme: System" key:@"" tag:100 mods:0]];
-    [viewMenu addItem:[self menuItem:@"Theme: Light" key:@"" tag:101 mods:0]];
-    [viewMenu addItem:[self menuItem:@"Theme: Dark" key:@"" tag:102 mods:0]];
-    [viewMenu addItem:[NSMenuItem separatorItem]];
-    [viewMenu addItem:[self menuItem:@"Toggle Syntax Colour" key:@"" tag:45 mods:0]];
-    viewItem.submenu = viewMenu;
-    [mainMenu addItem:viewItem];
-
-    // Help Menu
-    NSMenuItem* helpItem = [[NSMenuItem alloc] init];
-    NSMenu* helpMenu = [[NSMenu alloc] initWithTitle:@"Help"];
-    [helpMenu addItem:[self menuItem:@"Keyboard Shortcuts" key:@"k" tag:27
-                                mods:NSEventModifierFlagCommand]];
-    helpItem.submenu = helpMenu;
-    [mainMenu addItem:helpItem];
-
-    NSApp.mainMenu = mainMenu;
 }
 
 @end
 
+typedef struct {
+    // 0 begin menu, 1 command, 2 separator, 3 about, 4 hide, 5 hide others, 6 show all.
+    uint32_t kind;
+    uint32_t tag;
+    // Modifier bits as in `encode_mods`.
+    uint32_t mods;
+    const char* title;
+    // Key equivalent (UTF-8); empty for none.
+    const char* key;
+} MacMenuItem;
+
+// Layouts shared with Rust (`macos.rs` asserts the same sizes): a mismatch fails the build.
+_Static_assert(sizeof(MacFontMetrics) == 20, "MacFontMetrics layout");
+_Static_assert(sizeof(MacRasterGlyph) == 40, "MacRasterGlyph layout");
+_Static_assert(sizeof(MacDisplayInfo) == 32, "MacDisplayInfo layout");
+_Static_assert(sizeof(MacWindowPlacement) == 56, "MacWindowPlacement layout");
+_Static_assert(sizeof(MacCallbacks) == 168, "MacCallbacks layout");
+_Static_assert(sizeof(MacMenuItem) == 32, "MacMenuItem layout");
+
+static NSString* menu_string(const char* s) {
+    NSString* out = s ? [NSString stringWithUTF8String:s] : nil;
+    return out ?: @"";
+}
+
+// Replace the menu bar with Rust's model (`EditorApp::menu`).
+void mac_set_menu(const MacMenuItem* items, size_t count) {
+    @autoreleasepool {
+        NSMenu* bar = [[NSMenu alloc] init];
+        NSMenu* current = nil;
+        NSString* appName = @"";
+        for (size_t i = 0; i < count; i++) {
+            const MacMenuItem* it = &items[i];
+            NSString* title = menu_string(it->title);
+            if (it->kind == 0) {
+                NSMenuItem* top = [[NSMenuItem alloc] init];
+                current = [[NSMenu alloc] initWithTitle:title];
+                top.submenu = current;
+                [bar addItem:top];
+                if (bar.numberOfItems == 1) appName = title;
+                continue;
+            }
+            if (!current) continue;
+            switch (it->kind) {
+                case 1: {
+                    NSMenuItem* mi = [[NSMenuItem alloc] initWithTitle:title
+                                                                action:@selector(dispatchMenuCommand:)
+                                                         keyEquivalent:menu_string(it->key)];
+                    mi.target = g_delegate;
+                    mi.tag = (NSInteger)it->tag;
+                    NSEventModifierFlags m = 0;
+                    if (it->mods & 1) m |= NSEventModifierFlagShift;
+                    if (it->mods & 2) m |= NSEventModifierFlagControl;
+                    if (it->mods & 4) m |= NSEventModifierFlagOption;
+                    if (it->mods & 8) m |= NSEventModifierFlagCommand;
+                    mi.keyEquivalentModifierMask = m;
+                    [current addItem:mi];
+                    break;
+                }
+                case 2:
+                    [current addItem:[NSMenuItem separatorItem]];
+                    break;
+                case 3:
+                    [current addItemWithTitle:[NSString stringWithFormat:@"About %@", appName]
+                                       action:@selector(orderFrontStandardAboutPanel:)
+                                keyEquivalent:@""];
+                    break;
+                case 4:
+                    [current addItemWithTitle:[NSString stringWithFormat:@"Hide %@", appName]
+                                       action:@selector(hide:)
+                                keyEquivalent:@"h"];
+                    break;
+                case 5: {
+                    NSMenuItem* mi = [current addItemWithTitle:@"Hide Others"
+                                                        action:@selector(hideOtherApplications:)
+                                                 keyEquivalent:@"h"];
+                    mi.keyEquivalentModifierMask =
+                        NSEventModifierFlagCommand | NSEventModifierFlagOption;
+                    break;
+                }
+                case 6:
+                    [current addItemWithTitle:@"Show All"
+                                       action:@selector(unhideAllApplications:)
+                                keyEquivalent:@""];
+                    break;
+                default:
+                    break;
+            }
+        }
+        NSApp.mainMenu = bar;
+    }
+}
+
 void mac_wake_main_loop(void) {
     dispatch_async(dispatch_get_main_queue(), ^{
         if (g_delegate) {
-            [g_delegate onTick:nil];
+            [g_delegate onWake:nil];
         }
     });
+}
+
+void mac_schedule_wakeup(int64_t delay_ms) {
+    if (g_delegate) {
+        [g_delegate scheduleWakeup:delay_ms];
+    }
 }
 
 static int verify_view_surface(EditorSurfaceView* view, const char* phase) {
@@ -1931,7 +1723,9 @@ int mac_run_smoke_test(MacCallbacks cb) {
         del.smokeMode = YES;
         g_delegate = del;
         [NSApp setDelegate:del];
-        [del applicationDidFinishLaunching:nil];
+        [del applicationDidFinishLaunching:
+                 [NSNotification notificationWithName:NSApplicationDidFinishLaunchingNotification
+                                               object:NSApp]];
         [[NSRunLoop mainRunLoop] runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.01]];
 
         int ok = 1;
@@ -1952,7 +1746,9 @@ int mac_run_smoke_test(MacCallbacks cb) {
             if (!verify_view_surface(g_view, "resize-shrink")) ok = 0;
         }
         if (ok && g_window) {
-            [del windowDidEndLiveResize:nil];
+            [del windowDidEndLiveResize:
+                     [NSNotification notificationWithName:NSWindowDidEndLiveResizeNotification
+                                                   object:g_window]];
             mac_close_window();
             if (g_view.layer.contents != nil) {
                 fprintf(stderr, "[gui-smoke] hide: expected layer.contents == nil after close\n");
@@ -1966,7 +1762,7 @@ int mac_run_smoke_test(MacCallbacks cb) {
 
         [NSObject cancelPreviousPerformRequestsWithTarget:del];
         stop_fs_watcher_stream();
-        [del stopBlinkTimer];
+        [del scheduleWakeup:-1];
         if (g_view) {
             [g_view releaseAllSlotsAndClearLayer];
         }
@@ -1994,7 +1790,7 @@ void mac_run_app(MacCallbacks cb) {
         [NSApp run];
         [NSObject cancelPreviousPerformRequestsWithTarget:del];
         stop_fs_watcher_stream();
-        [del stopBlinkTimer];
+        [del scheduleWakeup:-1];
         MacCallbacks cleared = {0};
         del.cb = cleared;
         if (g_view) {

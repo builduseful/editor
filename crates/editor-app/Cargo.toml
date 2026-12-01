@@ -8,3 +8,6 @@ license.workspace = true
 editor-platform = { path = "../editor-platform" }
 editor-core = { path = "../editor-core" }
 editor-render = { path = "../editor-render" }
+
+[dev-dependencies]
+editor-os = { path = "../editor-os" }

@@ -4,6 +4,33 @@ All notable user-facing changes to `editor` are documented here.
 The workspace version in `Cargo.toml` (`[workspace.package] version`) is the
 single source of truth for `editor`, `editor-gui`, `Editor.app`, and GitHub Releases.
 
+## [0.6.4] - 2026-12-01
+
+### Changed
+- **Menu shortcuts come from the keymap:** the menu bar and every shortcut label are generated from the one shortcut table, so they always show the keys that actually run each command.
+- **Settings live in one small file** in the editor's private state folder, written in batches (about a second after the last change, and when the window loses focus, hides or quits). Settings from earlier versions are imported once on first launch.
+- **Mouse wheels scroll by the real line height** of the document instead of a fixed 18 points.
+- Choosing a menu command while the window is closed or hidden brings the window back (except Quit, Check for Updates and theme changes).
+
+### Fixed
+- **Menu shortcuts respect context:** a shortcut that matches a menu item now goes through the same keymap as typing, so context-specific bindings and vim mode win. For example, `⌘G` with the find bar open finds the next match instead of opening Go to Line.
+- **Opening the editor a second time hands over to the running window** (with any file or folder you passed) instead of starting a second copy that ignores CLI requests.
+- **Timers no longer drift or spin:** the caret blink and every other deadline share one one-shot timer that fires only when something is due, and input events always read a fresh clock.
+- **Git status no longer goes stale:** a file change during the git refresh cooldown is now deferred until the cooldown ends instead of being dropped.
+- **File changes are never silently missed:** when the system drops or coalesces file events (bursts of more than 256 changes, or an overflowing event queue), the editor reconciles everything it shows. The editor's own save temporaries are recognised everywhere from one list, so they never trigger refreshes.
+- **CLI requests that close or quit the editor always get their reply:** replies are written before the editor acts on them.
+
+### Security
+- The CLI socket lives in a private per-user folder rather than the shared temp folder (with the old owner-only `/tmp` path as a last resort).
+- `git` runs without credential prompts or optional locks, with stdin closed and its output capped; oversized output stops the process.
+- Revealing files and opening links only accept absolute paths and vetted `http(s)` URLs, checked again just before anything runs.
+- Update downloads are unpacked into a freshly created owner-only folder.
+- The editor's private state folder is made owner-only again if its permissions were loosened (symlinks are never followed).
+- Links containing quotes, angle brackets, backslashes or backticks are refused before reaching the system's URL opener.
+- Session state and hot-exit backups are owner-only from the moment they are created (`0600` files, `0700` directories), instead of being tightened after writing.
+- The CLI socket bounds how many requests can wait for the editor and no longer echoes unrecognised input back to the client.
+- Copy-on-write saves pass file paths to the system byte-for-byte, so names that are not valid UTF-8 are never mangled.
+
 ## [0.6.3] - 2026-11-29
 
 ### Changed

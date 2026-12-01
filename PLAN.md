@@ -14,7 +14,7 @@
 | ID | Decision | Rationale |
 | --- | --- | --- |
 | R1 | **100% Pure Rust (`std` only), zero third-party crates.** | Full control, sub-second incremental compiles, tiny binaries, zero supply-chain bloat, offline builds. |
-| R2 | **Minimal Adapter Pattern (`editor-platform`).** | Only irreducible OS boundaries sit behind traits: `FileSystem`, 2-method `GlyphRasterizer`, `Clipboard`, `PlatformHost`, `MainLoopWaker`, and raw BGRA8 framebuffer presentation. 95%+ of the editor compiles untouched on any OS. |
+| R2 | **Strict Portability Boundary (`editor-platform` contract, `editor-os`, thin adapters).** | Portable crates never touch the OS: they use `FileSystem`, 2-method `GlyphRasterizer`, `PlatformHost` (main thread), `Services` (any thread, written once in `editor-os`), `HostInfo` / `Conventions` data and `IpcInbox`, enforced by the `boundary` test. A new OS is one adapter crate plus a few `cfg` arms in `editor-os` (see AGENTS.md). |
 | R3 | **Custom CPU Software Rasterizer + Shelf-Packed Glyph Atlas (`editor-render`).** | Pixel-identical rendering across all OSes, zero native-control hybrids (`NSOutlineView`/`NSScrollView`/`NSTextField`), O(1) 96-entry direct-indexed ASCII table, sub-millisecond dirty-rect & scroll-blit frames. |
 | R4 | **Monoid Order-Statistic B-Tree Piece Table (`editor-core`).** | Associative CRLF-aware `Summary { bytes, breaks, starts_with_lf, ends_with_cr }` keeps exact line counts across arbitrary edits in O(log N). Paged 512 KB base cache + 16 KB lazy SWAR indexing opens multi-GB files in < 1 ms. |
 | R5 | **32-Byte SWAR & Linear-Time Regex in 100% Safe Rust.** | 4×`u64` unrolled SWAR scanning, rarest-pair byte filtering, and a ReDoS-proof Thompson NFA / PikeVM regex engine (`O(N × M)`) with literal/alternation prefilters and `$0`–`$9` capture replacement. |
@@ -30,24 +30,26 @@
 
 ```text
 crates/
-├── editor-platform/   # Pure traits + POD types + StdFileSystem + MemoryFileSystem
-│                      # + BuiltinBitmapRasterizer + Framebuffer + PNG encoder
-│                      # + Per-OS IgnoreRules & .gitignore + Git discovery/status
-│                      # + SemVer version, GitHub Releases updater & IPC
+├── editor-platform/   # The contract: traits (FileSystem, GlyphRasterizer, PlatformHost, Services),
+│                      # plain data (InputEvent, HostInfo, Conventions, Menu, Prefs), wire
+│                      # protocols (IPC, update manifest), pure helpers (ignore rules, git
+│                      # parsing, SemVer, SHA-256) and headless fakes. No OS access.
 ├── editor-core/       # PieceTree, 32-byte SWAR, linear-time Regex, Search,
 │                      # Myers line diff, Grapheme/Emoji, Undo, Syntax plugins, Document
 ├── editor-render/     # Build Useful Theme, GlyphAtlas, Painter, Viewport, Sidebar,
 │                      # TabStrip, TextInput, Find/Replace, Two-Pane Palette & SearchSlab,
 │                      # Pins, Shortcuts Overlay, Modal Confirm, Status Bar
-├── editor-app/        # Platform-agnostic App controller (Keymap, Buffers, 2×2 Panes,
-│                      # Multi-Cursor, Vim mode, Session store, AutoPairs, FS Undo,
-│                      # partial dirty-rect redraws, preferences, a11y snapshot)
+├── editor-app/        # Platform-agnostic App controller (Keymap, menu model, launch,
+│                      # Buffers, 2×2 Panes, Multi-Cursor, Vim mode, Session store,
+│                      # AutoPairs, FS Undo, prefs, wakeup deadlines, a11y snapshot)
+├── editor-os/         # OS code shared by every binary: StdFileSystem, app paths, IPC
+│                      # socket, Services (HTTPS, git, reveal/open-URL), updater, launch
 ├── editor-cli/        # Deterministic JSON CLI (`editor` binary): read, write, edit,
 │                      # info, validate, batch, live IPC commands, version, schema
-└── editor-macos/      # Minimal macOS adapter (ObjC/C via build.rs):
-                       # CoreText single-cluster rasterizer, IOSurface zero-copy blit,
-                       # FSEvents watcher, events, menus, drag-and-drop, NSUserDefaults,
-                       # APFS clonefile, + Editor.app packager with pure-Rust icon
+└── editor-macos/      # macOS adapter (ObjC/C via build.rs): window and event loop,
+                       # CoreText rasterizer, IOSurface zero-copy blit, FSEvents, native
+                       # menu drawn from `menu()`, file panels, drag-and-drop,
+                       # + Editor.app packager with pure-Rust icon
 scripts/
 └── install-macos.sh   # Minimal atomic macOS installer & uninstaller (zero scattered files)
 ```
@@ -94,6 +96,9 @@ scripts/
 - [x] **OS-Agnostic Git Awareness (`editor-platform::git` + `editor-core::diff`)**: pure-Rust `.git/HEAD` branch display (supporting worktrees, submodules, detached HEAD, rebase/merge/cherry-pick), live in-memory Myers O(ND) gutter diff ticks over FNV-1a line hashes with `⌥F5`/`⇧⌥F5` hunk navigation, lazy sidebar `.gitignore` dimming and `M`/`A`/`U`/`!` + folder dirty-dot cues via single-flight, pathspec-scoped, lock-free `git --no-optional-locks status` with adaptive backoff.
 - [x] **Monorepos & Repos-within-Repos**: innermost-repo resolution for active file branch & gutter diff, bounded 4-repo `GitStatusCache`, ancestor `.gitignore` loading with exact Git anchoring (`LayerScope::Ancestor`), nested `.git` boundary isolation in sidebar and workspace walker, and dual-path single-stream `FSEvents` watching of external `.git` directories with C-level filtering.
 - [x] **Multi-Cursor Completion & Search in Files Polish**: atomic `Document::edit_multi` for `⌘⌫`, `Shift+Tab`, `⇧⌘D`, `⇧⌘K`, and `⌘/` across all carets; opt-in `Paths` glob/negation filter (`*.rs, crates/, !tests/`) and opt-in `Replace` in Files gated by custom `ConfirmModal` (updating open/split/parked buffers in-memory + undoable, unopened files atomically).
+
+### Chunk 7½ — Portability Boundary
+- [x] **Strict OS boundary**: `editor-os` crate for shared OS code; `Services` contract (git, HTTPS, updater, reveal/open-URL, wake); `Conventions::for_os` as the only OS switch (shortcut matching and labels, menu layout, close-window behaviour, ignore tables); portable prefs file, launch sequence, menu model, one-shot wakeup timer, IPC drain and watch decisions in `editor-app`; FFI layout asserts; `boundary` test with an empty allowlist; Linux and Windows CI.
 
 ---
 

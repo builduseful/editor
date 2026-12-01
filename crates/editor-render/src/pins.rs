@@ -6,7 +6,7 @@
 //!   `J`/`K` or `⌥↑`/`⌥↓` reorders pins; `p`/`m` toggles pin; `d`/`⌫` unpins or closes;
 //!   `Enter` activates; `⌃V`/`⌘Enter` splits right; `⌃X` splits down; `Esc`/`q` closes.
 
-use editor_platform::{FontStyle, GlyphRasterizer, Key, Modifiers, PixelRect};
+use editor_platform::{FontStyle, GlyphRasterizer, Key, LabelStyle, Modifiers, PixelRect};
 
 use crate::atlas::GlyphAtlas;
 use crate::painter::Painter;
@@ -46,6 +46,10 @@ enum Row {
 
 pub struct PinsOverlay {
     pub visible: bool,
+    /// Shortcut label style of the host platform.
+    pub labels: LabelStyle,
+    /// Label of the pin-current-file shortcut (from the keymap; empty when unbound).
+    pub pin_shortcut: String,
     entries: Vec<PinEntry>,
     rows: Vec<Row>,
     selected_row: usize,
@@ -65,6 +69,8 @@ impl PinsOverlay {
     pub fn new() -> Self {
         Self {
             visible: false,
+            labels: LabelStyle::Glyphs,
+            pin_shortcut: String::new(),
             entries: Vec::new(),
             rows: Vec::new(),
             selected_row: 0,
@@ -507,7 +513,11 @@ impl PinsOverlay {
             painter.draw_text_ui(
                 (list_clip.x + px(6.0, scale)) as f32,
                 list_clip.y as f32 + nm.ascent + px(6.0, scale) as f32,
-                "Press ⌘M to pin the current file",
+                &if self.pin_shortcut.is_empty() {
+                    "No pinned files".to_string()
+                } else {
+                    format!("Press {} to pin the current file", self.pin_shortcut)
+                },
                 FontStyle::Ui,
                 name_px,
                 theme.text_muted,
@@ -712,7 +722,17 @@ impl PinsOverlay {
         painter.draw_text_ui(
             (card.x + pad) as f32,
             fbase,
-            "1–9 jump  ·  ↵ open  ·  ⌃V/⌃X split  ·  p pin  ·  ⌥↑↓ reorder  ·  d remove",
+            &{
+                let l = self.labels;
+                format!(
+                    "1–9 jump  ·  {} open  ·  {}/{} split  ·  p pin  ·  {}{} reorder  ·  d remove",
+                    l.key(Key::Enter),
+                    l.chord(Key::Char('v'), false, true, false, false),
+                    l.chord(Key::Char('x'), false, true, false, false),
+                    l.modifiers(false, false, true, false),
+                    l.keys(&[Key::Up, Key::Down]),
+                )
+            },
             FontStyle::Ui,
             hint_px,
             theme.text_muted,

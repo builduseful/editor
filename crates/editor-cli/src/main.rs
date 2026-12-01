@@ -20,7 +20,8 @@ use std::process::ExitCode;
 use std::time::Instant;
 
 use editor_core::{Document, DocumentError, SearchOptions};
-use editor_platform::{FileRev, FileSystem, StdFileSystem};
+use editor_os::StdFileSystem;
+use editor_platform::{FileRev, FileSystem};
 
 use crate::json::JsonBuf;
 use crate::json_parse::{parse_json, JsonValue};
@@ -1558,78 +1559,30 @@ fn resolve_open_path(
 }
 
 fn launch_gui_process(sidebar_root: Option<&Path>, target: Option<&Path>) -> Result<(), String> {
-    // Prefer the enclosing `Editor.app` bundle when `editor` is invoked from inside
-    // `Editor.app/Contents/MacOS/editor` (including via a `/usr/local/bin/editor` symlink),
-    // else sibling `Editor.app`, else `/Applications/Editor.app`, else sibling `editor-gui`.
-    let current_exe = std::env::current_exe().ok();
-    let canonical_exe = current_exe
-        .as_deref()
-        .and_then(|p| std::fs::canonicalize(p).ok())
-        .or(current_exe);
-    let exe_dir = canonical_exe
-        .as_deref()
-        .and_then(|p| p.parent().map(Path::to_path_buf));
-
-    let mut gui_args: Vec<String> = Vec::new();
+    let mut gui_args: Vec<std::ffi::OsString> = Vec::new();
     let effective_root = match (sidebar_root, target) {
         (Some(r), _) => Some(r),
         (None, Some(t)) if t.is_dir() => Some(t),
         _ => None,
     };
     if let Some(root) = effective_root {
-        gui_args.push("--sidebar-root".to_string());
-        gui_args.push(root.to_string_lossy().into_owned());
+        gui_args.push("--sidebar-root".into());
+        gui_args.push(root.as_os_str().to_owned());
     }
     if let Some(t) = target {
         if !t.is_dir() {
-            gui_args.push(t.to_string_lossy().into_owned());
+            gui_args.push(t.as_os_str().to_owned());
         }
     }
-
-    #[cfg(target_os = "macos")]
-    {
-        let mut candidates: Vec<PathBuf> = Vec::new();
-        if let Some(ref exe) = canonical_exe {
-            if let Some(bundle) = editor_platform::enclosing_app_bundle(exe) {
-                candidates.push(bundle);
-            }
+    editor_os::launch_gui(&gui_args)?;
+    // Give the new GUI a moment to bind its socket so follow-up commands reach it.
+    let sock = editor_os::ipc::default_socket_path();
+    for _ in 0..80 {
+        if editor_os::ipc::send_ping(&sock).is_ok() {
+            break;
         }
-        if let Some(ref dir) = exe_dir {
-            candidates.push(dir.join("Editor.app"));
-        }
-        candidates.push(PathBuf::from("/Applications/Editor.app"));
-        if let Ok(home) = std::env::var("HOME") {
-            candidates.push(PathBuf::from(home).join("Applications/Editor.app"));
-        }
-        if let Some(app_bundle) = candidates.into_iter().find(|p| p.exists()) {
-            let mut cmd = std::process::Command::new("/usr/bin/open");
-            cmd.arg("-n").arg(&app_bundle);
-            if !gui_args.is_empty() {
-                cmd.arg("--args").args(&gui_args);
-            }
-            let status = cmd.status().map_err(|e| e.to_string())?;
-            if !status.success() {
-                return Err(format!("open failed with status {status}"));
-            }
-            let sock = editor_platform::ipc::default_socket_path();
-            for _ in 0..80 {
-                if editor_platform::ipc::send_ping(&sock).is_ok() {
-                    break;
-                }
-                std::thread::sleep(std::time::Duration::from_millis(10));
-            }
-            return Ok(());
-        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
     }
-
-    let gui_bin = exe_dir
-        .map(|d| d.join("editor-gui"))
-        .filter(|p| p.exists())
-        .unwrap_or_else(|| PathBuf::from("editor-gui"));
-    std::process::Command::new(&gui_bin)
-        .args(&gui_args)
-        .spawn()
-        .map_err(|e| format!("failed to launch {}: {e}", gui_bin.display()))?;
     Ok(())
 }
 
@@ -1678,11 +1631,11 @@ fn cmd_open(
         }
     }
 
-    let sock = editor_platform::ipc::default_socket_path();
-    let gui_running = editor_platform::ipc::send_ping(&sock).is_ok();
+    let sock = editor_os::ipc::default_socket_path();
+    let gui_running = editor_os::ipc::send_ping(&sock).is_ok();
     let (launched, status) = if gui_running {
         if let Some(ref root) = sidebar_root {
-            if let Ok(editor_platform::ipc::IpcReply::Error(m)) = editor_platform::ipc::send_command(
+            if let Ok(editor_platform::ipc::IpcReply::Error(m)) = editor_os::ipc::send_command(
                 &sock,
                 &editor_platform::ipc::IpcCommand::OpenFolder(root.clone()),
             ) {
@@ -1691,7 +1644,7 @@ fn cmd_open(
             }
         }
         if let Some(ref p) = target {
-            match editor_platform::ipc::send_command(
+            match editor_os::ipc::send_command(
                 &sock,
                 &editor_platform::ipc::IpcCommand::Open(p.clone()),
             ) {
@@ -1706,7 +1659,7 @@ fn cmd_open(
                 }
             }
         } else {
-            let _ = editor_platform::ipc::send_command(
+            let _ = editor_os::ipc::send_command(
                 &sock,
                 &editor_platform::ipc::IpcCommand::Action("focus".to_string()),
             );
@@ -2000,8 +1953,8 @@ fn cmd_quit(command_name: &str, args: &[String], start: Instant) -> u8 {
         }
     }
 
-    let sock = editor_platform::ipc::default_socket_path();
-    match editor_platform::ipc::send_command(
+    let sock = editor_os::ipc::default_socket_path();
+    match editor_os::ipc::send_command(
         &sock,
         &editor_platform::ipc::IpcCommand::Quit { force },
     ) {
@@ -2051,8 +2004,8 @@ fn send_live_gui_command(
     cmd: &editor_platform::ipc::IpcCommand,
     start: Instant,
 ) -> u8 {
-    let sock = editor_platform::ipc::default_socket_path();
-    match editor_platform::ipc::send_command(&sock, cmd) {
+    let sock = editor_os::ipc::default_socket_path();
+    match editor_os::ipc::send_command(&sock, cmd) {
         Ok(editor_platform::ipc::IpcReply::Json(state_json)) => {
             emit_ok(command_name, start, &format!("[{state_json}]"));
             0
@@ -2079,8 +2032,8 @@ fn send_live_gui_command(
 }
 
 fn cmd_status(start: Instant) -> u8 {
-    let sock = editor_platform::ipc::default_socket_path();
-    match editor_platform::ipc::send_command(&sock, &editor_platform::ipc::IpcCommand::Status) {
+    let sock = editor_os::ipc::default_socket_path();
+    match editor_os::ipc::send_command(&sock, &editor_platform::ipc::IpcCommand::Status) {
         Ok(editor_platform::ipc::IpcReply::Json(state_json)) => {
             emit_ok("status", start, &format!("[{state_json}]"));
             0
@@ -2628,7 +2581,7 @@ fn cmd_action(fs: &dyn FileSystem, globals: &GlobalOpts, args: &[String], start:
 }
 
 fn cli_https_get(url: &str, max_bytes: usize) -> Result<Vec<u8>, String> {
-    editor_platform::update::https_get_via_curl(url, max_bytes)
+    editor_os::update::https_get(url, max_bytes)
 }
 
 fn cmd_update(args: &[String], start: Instant) -> u8 {
@@ -2674,7 +2627,7 @@ fn cmd_update(args: &[String], start: Instant) -> u8 {
         }
     };
 
-    let outcome = match editor_platform::check_manifest_bytes(&manifest_bytes) {
+    let outcome = match editor_platform::check_manifest_bytes(&manifest_bytes, editor_os::update::asset_keys()) {
         Ok(o) => o,
         Err(e) => {
             emit_err("update", start, "E_UPDATE", &e, None);
@@ -2709,89 +2662,40 @@ fn cmd_update(args: &[String], start: Instant) -> u8 {
                 return 0;
             }
 
-            #[cfg(target_os = "macos")]
-            {
-                let target_app = if let Some(p) = app_override {
-                    p
-                } else {
-                    let exe = std::env::current_exe()
-                        .ok()
-                        .and_then(|p| std::fs::canonicalize(&p).ok().or(Some(p)));
-                    let enclosing = exe
-                        .as_deref()
-                        .and_then(editor_platform::enclosing_app_bundle)
-                        .filter(|p| {
-                            !editor_platform::update::is_dev_build_path(p)
-                                && !editor_platform::update::is_app_translocated(p)
-                        });
-                    let mut candidates: Vec<PathBuf> = Vec::new();
-                    if let Some(b) = enclosing {
-                        candidates.push(b);
-                    }
-                    candidates.push(PathBuf::from("/Applications/Editor.app"));
-                    if let Ok(home) = std::env::var("HOME") {
-                        candidates.push(PathBuf::from(home).join("Applications/Editor.app"));
-                    }
-                    match candidates.into_iter().find(|p| p.exists()) {
-                        Some(p) => p,
-                        None => {
-                            emit_err(
-                                "update",
-                                start,
-                                "E_NOT_FOUND",
-                                "Editor.app not found (pass --app PATH or run scripts/install-macos.sh)",
-                                None,
-                            );
-                            return 2;
-                        }
-                    }
-                };
+            let target_app = match editor_os::update::find_app_to_update(app_override.as_deref()) {
+                Ok(p) => p,
+                Err(e) => {
+                    emit_err("update", start, "E_NOT_FOUND", &e, None);
+                    return 2;
+                }
+            };
 
-                let archive = match cli_https_get(
-                    &info.asset_url,
-                    editor_platform::update::MAX_ARCHIVE_BYTES,
-                ) {
-                    Ok(b) => b,
-                    Err(e) => {
-                        emit_err("update", start, "E_NETWORK", &e, None);
-                        return 1;
-                    }
-                };
-
-                if let Err(e) = editor_platform::update::install_macos_tar_gz(
-                    &archive,
-                    &info.sha256,
-                    &info.version,
-                    &target_app,
-                ) {
-                    emit_err("update", start, "E_UPDATE", &e, Some(&target_app));
+            let archive = match cli_https_get(
+                &info.asset_url,
+                editor_platform::update::MAX_ARCHIVE_BYTES,
+            ) {
+                Ok(b) => b,
+                Err(e) => {
+                    emit_err("update", start, "E_NETWORK", &e, None);
                     return 1;
                 }
+            };
 
-                let mut res = JsonBuf::new();
-                res.push_raw("[{\"current\":");
-                res.push_str(VERSION);
-                res.push_raw(",\"latest\":");
-                res.push_str(&info.version);
-                res.push_raw(",\"update_available\":true,\"updated\":true,\"target\":");
-                res.push_str(&target_app.to_string_lossy());
-                res.push_raw("}]");
-                emit_ok("update", start, &res.into_string());
-                0
+            if let Err(e) = editor_os::update::install_update_at(&target_app, &archive, &info) {
+                emit_err("update", start, "E_UPDATE", &e, Some(&target_app));
+                return 1;
             }
 
-            #[cfg(not(target_os = "macos"))]
-            {
-                let _ = app_override;
-                emit_err(
-                    "update",
-                    start,
-                    "E_UNSUPPORTED",
-                    "automatic CLI install is currently supported on macOS; pass --check to inspect available releases",
-                    None,
-                );
-                1
-            }
+            let mut res = JsonBuf::new();
+            res.push_raw("[{\"current\":");
+            res.push_str(VERSION);
+            res.push_raw(",\"latest\":");
+            res.push_str(&info.version);
+            res.push_raw(",\"update_available\":true,\"updated\":true,\"target\":");
+            res.push_str(&target_app.to_string_lossy());
+            res.push_raw("}]");
+            emit_ok("update", start, &res.into_string());
+            0
         }
     }
 }

@@ -4,46 +4,58 @@ version = 4
 
 [[package]]
 name = "editor-app"
-version = "0.6.3"
+version = "0.6.4"
 dependencies = [
  "editor-core",
+ "editor-os",
  "editor-platform",
  "editor-render",
 ]
 
 [[package]]
 name = "editor-cli"
-version = "0.6.3"
+version = "0.6.4"
 dependencies = [
  "editor-core",
+ "editor-os",
  "editor-platform",
 ]
 
 [[package]]
 name = "editor-core"
-version = "0.6.3"
+version = "0.6.4"
 dependencies = [
+ "editor-os",
  "editor-platform",
 ]
 
 [[package]]
 name = "editor-macos"
-version = "0.6.3"
+version = "0.6.4"
 dependencies = [
  "editor-app",
  "editor-core",
+ "editor-os",
  "editor-platform",
  "editor-render",
 ]
 
 [[package]]
+name = "editor-os"
+version = "0.6.4"
+dependencies = [
+ "editor-platform",
+]
+
+[[package]]
 name = "editor-platform"
-version = "0.6.3"
+version = "0.6.4"
 
 [[package]]
 name = "editor-render"
-version = "0.6.3"
+version = "0.6.4"
 dependencies = [
  "editor-core",
+ "editor-os",
  "editor-platform",
 ]

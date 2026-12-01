@@ -3,11 +3,14 @@
 //! Connects `editor-core`, `editor-render`, and the minimal `editor-platform` traits.
 //! 100% testable headlessly by feeding `InputEvent`s and inspecting document state
 //! and rendered pixels in `Framebuffer`.
+#![forbid(unsafe_code)]
 
 pub mod autopairs;
 pub mod buffers;
 pub mod fs_undo;
 pub mod keymap;
+pub mod launch;
+pub mod menu;
 pub mod panes;
 pub mod session;
 pub mod vim;
@@ -26,8 +29,9 @@ use editor_core::{
     TokenKind,
 };
 use editor_platform::{
-    display_path_string, is_safe_external_url, AppCommand, Clipboard, ConfirmChoice, CursorShape,
-    DragPhase, FileSystem, FontStyle, Framebuffer, GlyphRasterizer, InputEvent, Key, Modifiers,
+    display_path_string, is_safe_external_url, AppCommand, ConfirmChoice, Conventions,
+    CursorShape, DragPhase, FileSystem, HostInfo, IgnoreRules, Prefs, PrefsLoad, Services,
+    UpdateTarget, FontStyle, Framebuffer, GlyphRasterizer, InputEvent, Key, Modifiers,
     MouseButton, PixelRect, PlatformHost, SurfaceMut, SystemTheme, ThemePreference,
 };
 use editor_render::{
@@ -52,6 +56,7 @@ pub use buffers::{
     BufferId, OpenMode, ParkedBuffer, WorkingSet, DEFAULT_MAX_OPEN_TABS, MAX_PINS,
 };
 pub use keymap::{KeyChord, KeyScope, Keymap, ShortcutEntry};
+pub use launch::{snapshot, Env, LaunchConfig};
 pub use panes::{
     Arrangement, Direction, Divider, DividerAxis, DropPlan, DropZone, GridLayout, PaneId,
     PaneRect, PaneSlot, MAX_PANES,
@@ -211,7 +216,7 @@ enum PendingDiscardAction {
     DeletePath { path: PathBuf, is_dir: bool },
     MoveLargeFolder { src: PathBuf, dst_dir: PathBuf },
     ConfirmUpdate(editor_platform::UpdateInfo),
-    RestartForUpdate(PathBuf),
+    RestartForUpdate(UpdateTarget),
     ConfirmReplaceInFiles {
         query: String,
         replacement: String,
@@ -235,7 +240,7 @@ enum UpdateWorkerEvent {
     },
     InstallDone {
         version: String,
-        target_app: PathBuf,
+        target: UpdateTarget,
         result: Result<(), String>,
     },
 }
@@ -247,6 +252,35 @@ const MAX_EVICTED_VIEWS_RAM: usize = 32;
 /// After 10 seconds without user input, settle the caret calmly solid (like GTK/Emacs/WCAG)
 /// so the host can pause the 530 ms blink timer -> 0.00% idle CPU & single-surface RAM.
 pub const CARET_BLINK_IDLE_MS: u64 = 10_000;
+
+/// Every preference key, in one place (also the list offered to `PrefsImport`).
+pub const PREF_KEYS: &[&str] = &[
+    "AutoCheckUpdates",
+    "AutoPairs",
+    "FolderSessions",
+    "FontSize",
+    "LastFolder",
+    "LastUpdateCheckEpoch",
+    "MaxOpenTabs",
+    "SidebarSide",
+    "SidebarVisible",
+    "SidebarWidth",
+    "SyntaxDarkOverrides",
+    "SyntaxExtMap",
+    "SyntaxLightOverrides",
+    "SyntaxStyle",
+    "SyntaxTheme",
+    "Theme",
+    "VimMode",
+    "WordWrap",
+    "WordWrapByExt",
+    editor_platform::WINDOW_GEOMETRY_PREF_KEY,
+];
+
+/// Reads legacy settings for the given keys (e.g. from the OS defaults store).
+pub type PrefsImport = Box<dyn FnOnce(&[&str]) -> Vec<(String, String)>>;
+/// Caret blink half-period.
+const CARET_BLINK_INTERVAL_MS: u64 = 530;
 
 #[derive(Debug, Clone)]
 enum ContextMenuAction {
@@ -291,6 +325,24 @@ pub struct EditorApp {
     pub draft_store: DraftStore,
     /// Cached host state directory (`PlatformHost::state_dir()`), if persistent state is enabled.
     state_dir: Option<PathBuf>,
+    /// Host OS facts and the user-facing conventions derived from them.
+    host_info: HostInfo,
+    conv: Conventions,
+    /// OS capabilities for background work; `None` keeps headless runs offline and synchronous.
+    services: Option<Arc<dyn Services>>,
+    /// Persistent preferences (`<state_dir>/prefs`; memory only without a state dir).
+    prefs: Prefs,
+    /// First-run import of settings stored by an earlier version (see `Env::import_prefs`).
+    prefs_import: Option<PrefsImport>,
+    /// Window size requested on the command line (overrides the saved geometry).
+    pub launch_size: Option<(u32, u32)>,
+    /// `false` while hidden, minimized or closed (`InputEvent::WindowVisible`).
+    window_visible: bool,
+    watched_roots: Vec<PathBuf>,
+    /// Commands from the CLI and agents; dropped (closing the endpoint) when quitting.
+    ipc: Option<editor_platform::ipc::IpcInbox>,
+    /// Ignore rules for this OS and home directory (palette, watch pruning).
+    ignore_rules: IgnoreRules,
     /// Draft IDs explicitly discarded via `Don't Save` / `Reload` awaiting the next backup sync.
     discarded_draft_ids: Vec<u64>,
     /// File paths explicitly discarded via `Don't Save` awaiting backup cleanup.
@@ -337,7 +389,6 @@ pub struct EditorApp {
     pub vim: VimState,
     pub ime: ImeComposition,
     pending_discard: Option<PendingDiscardAction>,
-    pub use_in_app_modal: bool,
 
     pub search_matches: Vec<SearchMatch>,
     pub active_match: Option<usize>,
@@ -471,10 +522,19 @@ impl EditorApp {
             toast: ActionToast::default(),
             fs_undo: FsUndoStack::new(),
             keymap: Keymap::new(),
+            host_info: HostInfo::default(),
+            conv: Conventions::default(),
+            services: None,
+            prefs: Prefs::default(),
+            prefs_import: None,
+            launch_size: None,
+            window_visible: true,
+            watched_roots: Vec::new(),
+            ipc: None,
+            ignore_rules: IgnoreRules::default(),
             vim: VimState::new(),
             ime: ImeComposition::default(),
             pending_discard: None,
-            use_in_app_modal: false,
             search_matches: Vec::new(),
             active_match: None,
             theme_pref: ThemePreference::System,
@@ -527,42 +587,195 @@ impl EditorApp {
             drag: None,
             dirty_frame: true,
         };
+        app.apply_conventions();
         app.recompute_layout();
         app
     }
 
-    /// Load persisted user preferences from the host adapter (NSUserDefaults on macOS).
-    pub fn load_preferences(&mut self, host: &dyn PlatformHost) {
-        if let Some(w) = host.load_pref("SidebarWidth").and_then(|s| s.parse::<f32>().ok()) {
+    /// Adapters report physical modifiers; fill the platform's primary modifier.
+    fn resolve_modifiers(&self, mut event: InputEvent) -> InputEvent {
+        match &mut event {
+            InputEvent::KeyDown { mods, .. }
+            | InputEvent::MouseDown { mods, .. }
+            | InputEvent::MouseMove { mods, .. }
+            | InputEvent::MouseUp { mods, .. }
+            | InputEvent::Scroll { mods, .. }
+            | InputEvent::ScrollLines { mods, .. } => *mods = self.conv.resolve_primary(*mods),
+            _ => {}
+        }
+        event
+    }
+
+    /// Adopt the host's OS facts: shortcut matching and labels, ignore rules and menu wording
+    /// all follow `Conventions::for_os(info.os)`.
+    pub fn set_host_info(&mut self, info: HostInfo) {
+        self.host_info = info;
+        self.apply_conventions();
+    }
+
+    pub fn pref(&self, key: &str) -> Option<&str> {
+        self.prefs.get(key)
+    }
+
+    fn pref_string(&self, key: &str) -> Option<String> {
+        self.prefs.get(key).map(str::to_string)
+    }
+
+    /// Change a preference; it is written to disk in a batch shortly after (`next_wakeup_ms`).
+    pub fn set_pref(&mut self, key: &str, value: &str) {
+        debug_assert!(PREF_KEYS.contains(&key), "unregistered preference key {key}");
+        self.prefs.set(key, value, self.now_ms);
+    }
+
+    /// Persist settings, stop accepting IPC, then ask the host to quit.
+    fn request_quit(&mut self, host: &mut dyn PlatformHost) {
+        self.flush_prefs();
+        self.ipc = None;
+        host.request_quit();
+    }
+
+    /// The menu bar for this OS, with shortcuts from the keymap (adapters with native menus
+    /// draw it; clicks arrive as `InputEvent::Command`).
+    pub fn menu(&self) -> Vec<editor_platform::menu::Menu> {
+        menu::menu_bar(&self.keymap, &self.conv)
+    }
+
+    /// Close the window the way this OS does: hide and keep running, or quit.
+    fn close_window(&mut self, host: &mut dyn PlatformHost) {
+        if self.conv.keep_running_without_window {
+            self.flush_prefs();
+            host.hide_window();
+        } else {
+            self.request_quit(host);
+        }
+    }
+
+    /// Receive CLI/agent commands from `inbox` (drained on every `Wake`).
+    pub fn set_ipc_inbox(&mut self, inbox: Option<editor_platform::ipc::IpcInbox>) {
+        self.ipc = inbox;
+    }
+
+    /// Execute queued IPC commands and answer each one before the next.
+    fn drain_ipc(&mut self, rasterizer: &mut dyn GlyphRasterizer, host: &mut dyn PlatformHost) {
+        while let Some(pending) = self.ipc.as_ref().and_then(|inbox| inbox.try_recv()) {
+            let (reply, activate, should_quit) = self.execute_ipc(&pending.cmd, rasterizer, host);
+            if activate {
+                host.show_window();
+            }
+            pending.respond(reply);
+            if should_quit {
+                self.request_quit(host);
+                return;
+            }
+        }
+    }
+
+    /// Write pending preference changes now (no-op without a state dir or changes).
+    pub fn flush_prefs(&mut self) {
+        if let Some(sd) = self.state_dir.clone().or_else(|| self.host_info.state_dir.clone()) {
+            let _ = self.prefs.flush(self.fs.as_ref(), &sd, self.now_ms);
+        }
+    }
+
+    /// Where to open the window: an explicit launch size, else the saved geometry kept on the
+    /// current displays, else the default size.
+    pub fn initial_placement(
+        &self,
+        displays: &[editor_platform::DisplayInfo],
+    ) -> editor_platform::ResolvedWindowPlacement {
+        let (saved, size) = match self.launch_size {
+            Some(size) => (None, size),
+            None => (
+                self.prefs
+                    .get(editor_platform::WINDOW_GEOMETRY_PREF_KEY)
+                    .and_then(editor_platform::WindowGeometry::decode),
+                editor_platform::DEFAULT_WINDOW_SIZE_PT,
+            ),
+        };
+        editor_platform::resolve_window_placement(
+            saved.as_ref(),
+            displays,
+            size,
+            editor_platform::MIN_WINDOW_SIZE_PT,
+        )
+    }
+
+    /// Settings from an earlier version, imported once when no prefs file exists yet.
+    pub fn set_prefs_import(&mut self, import: Option<PrefsImport>) {
+        self.prefs_import = import;
+    }
+
+    /// Attach OS services (git, updates, reveal, open-URL, main-loop wake).
+    pub fn set_services(&mut self, services: Option<Arc<dyn Services>>) {
+        self.services = services;
+    }
+
+    pub fn host_info(&self) -> &HostInfo {
+        &self.host_info
+    }
+
+    pub fn conventions(&self) -> &Conventions {
+        &self.conv
+    }
+
+    fn apply_conventions(&mut self) {
+        self.conv = Conventions::for_os(self.host_info.os);
+        self.keymap.set_conventions(self.conv);
+        self.palette.labels = self.conv.shortcut_labels;
+        self.pins_overlay.labels = self.conv.shortcut_labels;
+        self.pins_overlay.pin_shortcut = self.keymap.label_for(AppCommand::TogglePin);
+        self.ignore_rules = IgnoreRules::new(self.conv.ignore, self.host_info.home_dir.clone());
+        self.palette.set_ignore_rules(self.ignore_rules.clone());
+        self.mark_dirty();
+    }
+
+    /// Read `<state_dir>/prefs` (importing legacy settings on first run) and apply it.
+    pub fn load_preferences(&mut self) {
+        if let Some(sd) = self.host_info.state_dir.clone() {
+            match Prefs::load(self.fs.as_ref(), &sd) {
+                PrefsLoad::Loaded(p) => self.prefs = p,
+                PrefsLoad::Missing => {
+                    if let Some(import) = self.prefs_import.take() {
+                        for (k, v) in import(PREF_KEYS) {
+                            if PREF_KEYS.contains(&k.as_str()) {
+                                self.prefs.set(&k, &v, self.now_ms);
+                            }
+                        }
+                    }
+                }
+                PrefsLoad::Unreadable => {}
+            }
+        }
+        if let Some(w) = self.pref_string("SidebarWidth").and_then(|s| s.parse::<f32>().ok()) {
             self.sidebar.set_width_pt(w);
         }
-        if let Some(vis) = host.load_pref("SidebarVisible") {
+        if let Some(vis) = self.pref_string("SidebarVisible") {
             self.sidebar_user_visible = vis == "1" || vis == "true";
             self.sidebar.set_visible(self.sidebar_user_visible);
         }
-        if let Some(side) = host.load_pref("SidebarSide").and_then(|s| SidebarSide::parse(&s)) {
+        if let Some(side) = self.pref_string("SidebarSide").and_then(|s| SidebarSide::parse(&s)) {
             self.sidebar.set_side(side);
         }
-        if let Some(max_tabs) = host
-            .load_pref("MaxOpenTabs")
+        if let Some(max_tabs) = self
+            .pref_string("MaxOpenTabs")
             .and_then(|s| s.parse::<usize>().ok())
         {
             self.max_open_tabs = max_tabs;
         }
-        if let Some(ext_map) = host.load_pref("SyntaxExtMap") {
+        if let Some(ext_map) = self.pref_string("SyntaxExtMap") {
             self.syntax_ext_map = parse_str_map(&ext_map);
         }
-        self.state_dir = host.state_dir();
+        self.state_dir = self.host_info.state_dir.clone();
         if let Some(ref sd) = self.state_dir {
             self.draft_store = DraftStore::load(self.fs.as_ref(), sd);
         }
-        if let Some(raw_sessions) = host.load_pref("FolderSessions") {
+        if let Some(raw_sessions) = self.pref_string("FolderSessions") {
             self.session_store = SessionStore::decode(&raw_sessions);
             self.last_saved_sessions = Some(raw_sessions);
         }
         if self.sidebar.root().is_none() {
             let mut restored_folder = false;
-            if let Some(raw_dir) = host.load_pref("LastFolder") {
+            if let Some(raw_dir) = self.pref_string("LastFolder") {
                 let dir = PathBuf::from(raw_dir.trim());
                 if !dir.as_os_str().is_empty() {
                     if self.fs.stat(&dir).map(|s| s.is_dir).unwrap_or(false) {
@@ -591,51 +804,51 @@ impl EditorApp {
                 }
             }
         }
-        if let Some(sz) = host.load_pref("FontSize").and_then(|s| s.parse::<f32>().ok()) {
+        if let Some(sz) = self.pref_string("FontSize").and_then(|s| s.parse::<f32>().ok()) {
             let clamped = sz.clamp(8.0, 36.0);
             self.viewport.font_size_pt = clamped;
             for p in &mut self.other_panes {
                 p.viewport.font_size_pt = clamped;
             }
         }
-        if let Some(wrap) = host.load_pref("WordWrap") {
+        if let Some(wrap) = self.pref_string("WordWrap") {
             self.default_word_wrap = wrap == "1" || wrap == "true";
         }
-        if let Some(ext_pref) = host.load_pref("WordWrapByExt") {
+        if let Some(ext_pref) = self.pref_string("WordWrapByExt") {
             self.wrap_by_ext = parse_wrap_by_ext(&ext_pref);
         }
-        if let Some(theme) = host.load_pref("Theme") {
+        if let Some(theme) = self.pref_string("Theme") {
             self.theme_pref = match theme.as_str() {
                 "light" => ThemePreference::Light,
                 "dark" => ThemePreference::Dark,
                 _ => ThemePreference::System,
             };
         }
-        if let Some(preset) = host
-            .load_pref("SyntaxTheme")
-            .or_else(|| host.load_pref("SyntaxStyle"))
+        if let Some(preset) = self
+            .pref_string("SyntaxTheme")
+            .or_else(|| self.pref_string("SyntaxStyle"))
             .and_then(|s| SyntaxThemePreset::parse(&s))
         {
             self.syntax_theme.preset = preset;
         }
-        if let Some(ov) = host.load_pref("SyntaxLightOverrides") {
+        if let Some(ov) = self.pref_string("SyntaxLightOverrides") {
             self.syntax_theme.light_overrides = SyntaxThemeConfig::decode_overrides(&ov);
         }
-        if let Some(ov) = host.load_pref("SyntaxDarkOverrides") {
+        if let Some(ov) = self.pref_string("SyntaxDarkOverrides") {
             self.syntax_theme.dark_overrides = SyntaxThemeConfig::decode_overrides(&ov);
         }
         self.rebuild_syntax_palettes();
-        if let Some(vim) = host.load_pref("VimMode") {
+        if let Some(vim) = self.pref_string("VimMode") {
             self.vim.set_enabled(vim == "1" || vim == "true");
         }
-        if let Some(ap) = host.load_pref("AutoPairs") {
+        if let Some(ap) = self.pref_string("AutoPairs") {
             self.auto_pairs = ap == "1" || ap == "true";
         }
-        if let Some(au) = host.load_pref("AutoCheckUpdates") {
+        if let Some(au) = self.pref_string("AutoCheckUpdates") {
             self.auto_check_updates = au == "1" || au == "true";
         }
-        if let Some(ts) = host
-            .load_pref("LastUpdateCheckEpoch")
+        if let Some(ts) = self
+            .pref_string("LastUpdateCheckEpoch")
             .and_then(|s| s.parse::<u64>().ok())
         {
             self.last_update_check_secs = ts;
@@ -648,43 +861,43 @@ impl EditorApp {
         self.mark_dirty();
     }
 
-    pub fn save_preferences(&self, host: &mut dyn PlatformHost) {
-        host.save_pref("SidebarWidth", &format!("{:.0}", self.sidebar.width_pt()));
-        host.save_pref(
+    pub fn save_preferences(&mut self, host: &mut dyn PlatformHost) {
+        self.set_pref("SidebarWidth", &format!("{:.0}", self.sidebar.width_pt()));
+        self.set_pref(
             "SidebarVisible",
             if self.sidebar_user_visible { "1" } else { "0" },
         );
-        host.save_pref("SidebarSide", self.sidebar.side().as_str());
-        host.save_pref("MaxOpenTabs", &self.max_open_tabs.to_string());
+        self.set_pref("SidebarSide", self.sidebar.side().as_str());
+        self.set_pref("MaxOpenTabs", &self.max_open_tabs.to_string());
         self.persist_last_folder(host);
-        host.save_pref("FolderSessions", &self.session_store.encode());
-        host.save_pref("FontSize", &format!("{:.1}", self.viewport.font_size_pt));
-        host.save_pref("WordWrap", if self.default_word_wrap { "1" } else { "0" });
-        host.save_pref("WordWrapByExt", &format_wrap_by_ext(&self.wrap_by_ext));
+        self.set_pref("FolderSessions", &self.session_store.encode());
+        self.set_pref("FontSize", &format!("{:.1}", self.viewport.font_size_pt));
+        self.set_pref("WordWrap", if self.default_word_wrap { "1" } else { "0" });
+        self.set_pref("WordWrapByExt", &format_wrap_by_ext(&self.wrap_by_ext));
         let t = match self.theme_pref {
             ThemePreference::System => "system",
             ThemePreference::Light => "light",
             ThemePreference::Dark => "dark",
         };
-        host.save_pref("Theme", t);
-        host.save_pref("SyntaxTheme", self.syntax_theme.preset.as_str());
-        host.save_pref(
+        self.set_pref("Theme", t);
+        self.set_pref("SyntaxTheme", self.syntax_theme.preset.as_str());
+        self.set_pref(
             "SyntaxLightOverrides",
             &SyntaxThemeConfig::encode_overrides(&self.syntax_theme.light_overrides),
         );
-        host.save_pref(
+        self.set_pref(
             "SyntaxDarkOverrides",
             &SyntaxThemeConfig::encode_overrides(&self.syntax_theme.dark_overrides),
         );
-        host.save_pref("SyntaxExtMap", &format_str_map(&self.syntax_ext_map));
-        host.save_pref("VimMode", if self.vim.enabled { "1" } else { "0" });
-        host.save_pref("AutoPairs", if self.auto_pairs { "1" } else { "0" });
-        host.save_pref(
+        self.set_pref("SyntaxExtMap", &format_str_map(&self.syntax_ext_map));
+        self.set_pref("VimMode", if self.vim.enabled { "1" } else { "0" });
+        self.set_pref("AutoPairs", if self.auto_pairs { "1" } else { "0" });
+        self.set_pref(
             "AutoCheckUpdates",
             if self.auto_check_updates { "1" } else { "0" },
         );
         if self.last_update_check_secs > 0 {
-            host.save_pref(
+            self.set_pref(
                 "LastUpdateCheckEpoch",
                 &self.last_update_check_secs.to_string(),
             );
@@ -906,13 +1119,12 @@ impl EditorApp {
     fn copy_markdown_code_block(
         &mut self,
         open_line: usize,
-        clipboard: &mut dyn Clipboard,
         host: &mut dyn PlatformHost,
     ) {
         let Some(body) = extract_code_block_body(&mut self.doc, open_line) else {
             return;
         };
-        clipboard.set_text(&body);
+        host.clipboard_set(&body);
         if let Some(SpecializedView::Markdown(ref mut md)) = self.specialized_view {
             md.mark_code_block_copied(open_line);
         }
@@ -1024,7 +1236,11 @@ impl EditorApp {
             return;
         }
         if is_safe_external_url(trimmed) {
-            if let Err(err) = host.open_url(trimmed) {
+            let result = match &self.services {
+                Some(services) => services.open_url(trimmed),
+                None => Err("Opening links is unavailable here".to_string()),
+            };
+            if let Err(err) = result {
                 self.set_notice(err, true);
                 host.request_redraw();
             }
@@ -1365,31 +1581,37 @@ impl EditorApp {
         out
     }
 
-    pub fn sync_fs_watch(&self, host: &mut dyn PlatformHost) {
-        host.watch_directory(self.sidebar.root());
-        self.sync_git_dir_watch(host);
-    }
-
-    fn sync_git_dir_watch(&self, host: &mut dyn PlatformHost) {
-        let git_dir = self
-            .active_git_repo
-            .as_ref()
-            .or(self.sidebar_git_repo.as_ref())
-            .map(|r| r.git_dir.as_path());
-        let extra = match (git_dir, self.sidebar.root()) {
-            (Some(gd), Some(root)) if gd.starts_with(root) => None,
-            (Some(gd), _) => Some(gd),
-            (None, _) => None,
-        };
-        host.watch_extra_directory(extra);
-    }
-
-    fn persist_last_folder(&self, host: &mut dyn PlatformHost) {
-        if let Some(root) = self.sidebar.root() {
-            host.save_pref("LastFolder", &root.to_string_lossy());
-            host.watch_directory(Some(root));
+    /// Watch the open folder and, when it lies outside it, the repository's `.git` directory;
+    /// nothing while the window is hidden. The host is only called when the set changes.
+    pub fn sync_fs_watch(&mut self, host: &mut dyn PlatformHost) {
+        let mut roots: Vec<PathBuf> = Vec::new();
+        if self.window_visible {
+            let root = self.sidebar.root().map(Path::to_path_buf);
+            let git_dir = self
+                .active_git_repo
+                .as_ref()
+                .or(self.sidebar_git_repo.as_ref())
+                .map(|r| r.git_dir.clone());
+            if let Some(gd) = git_dir {
+                if !root.as_deref().is_some_and(|r| gd.starts_with(r)) {
+                    roots.push(gd);
+                }
+            }
+            if let Some(r) = root {
+                roots.insert(0, r);
+            }
         }
-        self.sync_git_dir_watch(host);
+        if roots != self.watched_roots {
+            host.watch(&roots, &self.ignore_rules);
+            self.watched_roots = roots;
+        }
+    }
+
+    fn persist_last_folder(&mut self, host: &mut dyn PlatformHost) {
+        if let Some(root) = self.sidebar.root().map(Path::to_path_buf) {
+            self.set_pref("LastFolder", &root.to_string_lossy());
+        }
+        self.sync_fs_watch(host);
     }
 
     fn remember_evicted_view(&mut self, path: PathBuf, view: SavedViewPos) {
@@ -1537,8 +1759,8 @@ impl EditorApp {
     /// Makes `state_dir/backups/` match the current truth of `is_dirty()` for the active scope
     /// (writing immutable `d<id>_r<rev>.buf` files only when `doc.generation()` changed, committing
     /// `index.tsv` atomically, and orphan-GCing superseded `.buf` files).
-    fn sync_backups_now(&mut self, host: &mut dyn PlatformHost) -> Result<BackupSyncOutcome, String> {
-        if let Some(sd) = host.state_dir() {
+    fn sync_backups_now(&mut self) -> Result<BackupSyncOutcome, String> {
+        if let Some(sd) = self.host_info.state_dir.clone() {
             if self.state_dir.as_deref() != Some(sd.as_path()) {
                 self.state_dir = Some(sd.clone());
                 self.draft_store = DraftStore::load(self.fs.as_ref(), &sd);
@@ -2154,9 +2376,10 @@ impl EditorApp {
 
     /// Synchronous shutdown hook (called from macOS `applicationWillTerminate:` for Dock Quit / logout).
     pub fn handle_will_terminate(&mut self, host: &mut dyn PlatformHost) {
-        let _ = self.sync_backups_now(host);
+        let _ = self.sync_backups_now();
         self.save_session(host);
         self.gc_undo_now();
+        self.flush_prefs();
     }
 
     /// Unified open helper: if a verified Hot Exit draft exists for `canonical`, restores it dirty
@@ -2429,10 +2652,10 @@ impl EditorApp {
 
     /// Persist `FolderSessions` only if its encoded state changed (zero writes & zero FS watcher
     /// churn on focus loss when nothing moved or scrolled).
-    fn save_session_if_changed(&mut self, host: &mut dyn PlatformHost) {
+    fn save_session_if_changed(&mut self) {
         let encoded = self.update_session_store_from_live();
         if self.last_saved_sessions.as_deref() != Some(encoded.as_str()) {
-            host.save_pref("FolderSessions", &encoded);
+            self.set_pref("FolderSessions", &encoded);
             self.last_saved_sessions = Some(encoded);
         }
     }
@@ -2441,7 +2664,7 @@ impl EditorApp {
     pub fn save_session(&mut self, host: &mut dyn PlatformHost) {
         let encoded = self.update_session_store_from_live();
         self.persist_last_folder(host);
-        host.save_pref("FolderSessions", &encoded);
+        self.set_pref("FolderSessions", &encoded);
         self.last_saved_sessions = Some(encoded);
     }
 
@@ -2781,7 +3004,7 @@ impl EditorApp {
         let mut outgoing_backed_up = !self.any_buffer_dirty();
         if !same_folder {
             if matches!(
-                self.sync_backups_now(host),
+                self.sync_backups_now(),
                 Ok(BackupSyncOutcome::AllBackedUp)
             ) {
                 outgoing_backed_up = true;
@@ -2808,7 +3031,7 @@ impl EditorApp {
         self.save_preferences(host);
         self.sync_title(host);
         self.refresh_git_workspace(host, true);
-        self.refresh_git_head_for_active_doc(host);
+        self.refresh_git_head_for_active_doc();
         self.recompute_layout();
         self.mark_dirty();
         host.request_redraw();
@@ -3427,7 +3650,7 @@ impl EditorApp {
         self.sync_title(host);
         self.on_active_doc_git_changed(host);
         if had_draft {
-            let _ = self.sync_backups_now(host);
+            let _ = self.sync_backups_now();
         }
         self.save_session(host);
         if had_draft || had_persisted_undo {
@@ -4088,20 +4311,18 @@ impl EditorApp {
             return false;
         }
         self.framebuffer.ensure_pixels();
-        // Split borrow cleanly via local raw slice from our own Vec<u32> (valid for duration of paint).
-        let w = self.framebuffer.width;
-        let h = self.framebuffer.height;
-        let scale = self.framebuffer.scale;
-        let ptr = self.framebuffer.pixels.as_mut_ptr();
-        let len = self.framebuffer.pixels.len();
+        // Move the pixel Vec out for the paint (no allocation) so `self` stays mutably borrowable.
+        let mut pixels = std::mem::take(&mut self.framebuffer.pixels);
         let surf = SurfaceMut {
-            width: w,
-            height: h,
-            stride: w as usize,
-            scale,
-            pixels: unsafe { std::slice::from_raw_parts_mut(ptr, len) },
+            width: self.framebuffer.width,
+            height: self.framebuffer.height,
+            stride: self.framebuffer.width as usize,
+            scale: self.framebuffer.scale,
+            pixels: &mut pixels,
         };
-        self.render_into(surf, rasterizer)
+        let painted = self.render_into(surf, rasterizer);
+        self.framebuffer.pixels = pixels;
+        painted
     }
 
     /// Zero-copy render directly into an OS-owned surface (e.g. a locked macOS `IOSurface`).
@@ -4602,19 +4823,42 @@ impl EditorApp {
     /// Returns `false` when unfocused or once the caret has settled solid after
     /// `CARET_BLINK_IDLE_MS` with no expiring toast/notice — enabling 0.00% idle CPU
     /// and single-surface steady memory even while the window stays focused for reading.
-    pub fn wants_tick_timer(&self) -> bool {
+    /// Earliest time (in `PlatformHost::now_ms` milliseconds) at which the app needs an
+    /// `InputEvent::Wake`: the next caret blink, toast or notice expiry, or a deferred git
+    /// refresh. `None` while unfocused or settled, so an idle editor never wakes.
+    pub fn next_wakeup_ms(&self) -> Option<u64> {
+        // A pending preferences write is due even while unfocused.
+        let prefs_due = self.prefs.flush_due_ms().filter(|_| self.has_prefs_storage());
         if !self.window_focused {
-            return false;
+            return prefs_due;
         }
-        if self.toast.visible || self.notice.is_some() {
-            return true;
+        let now = self.now_ms;
+        let mut next: Option<u64> = None;
+        let mut at = |t: u64| next = Some(next.map_or(t, |n: u64| n.min(t)));
+        if let Some(t) = prefs_due {
+            at(t);
+        }
+        if self.toast.visible {
+            at(self.toast.expires_at_ms);
+        }
+        if let Some((_, _, exp)) = &self.notice {
+            at(*exp);
+        }
+        // While a refresh is in flight its completion wakes the loop (`Services::wake`).
+        if self.git_status_pending && !self.git_status_in_flight {
+            at(self.git_status_due_ms().unwrap_or(now));
         }
         match self.last_activity_ms {
-            None => true,
-            Some(t0) => {
-                self.now_ms.saturating_sub(t0) < CARET_BLINK_IDLE_MS || !self.caret_visible
+            // Blinking restarts on the next wake, which anchors the idle window.
+            None => at(self.last_blink_ms + CARET_BLINK_INTERVAL_MS),
+            Some(t0) if now.saturating_sub(t0) < CARET_BLINK_IDLE_MS => {
+                at((self.last_blink_ms + CARET_BLINK_INTERVAL_MS).min(t0 + CARET_BLINK_IDLE_MS));
             }
+            // Settled: one last wake only if the caret must turn solid.
+            Some(_) if !self.caret_visible => at(now),
+            Some(_) => {}
         }
+        next
     }
 
     /// Current caret visibility (useful for deterministic tests and host introspection).
@@ -4622,7 +4866,7 @@ impl EditorApp {
         self.caret_visible
     }
 
-    /// Advance caret blink state on `Tick { now_ms }`, settling solid after `CARET_BLINK_IDLE_MS`.
+    /// Advance caret blink state on `Wake`, settling solid after `CARET_BLINK_IDLE_MS`.
     /// Returns `true` if `caret_visible` changed and needs a redraw.
     fn advance_caret_blink(&mut self, now_ms: u64) -> bool {
         if !self.window_focused {
@@ -4637,7 +4881,7 @@ impl EditorApp {
             }
             return false;
         }
-        if now_ms.saturating_sub(self.last_blink_ms) >= 530 {
+        if now_ms.saturating_sub(self.last_blink_ms) >= CARET_BLINK_INTERVAL_MS {
             self.caret_visible = !self.caret_visible;
             self.last_blink_ms = now_ms;
             return true;
@@ -4645,14 +4889,96 @@ impl EditorApp {
         false
     }
 
+    /// Handle every deadline that `next_wakeup_ms` can report and that is now due.
+    fn has_prefs_storage(&self) -> bool {
+        self.state_dir.is_some() || self.host_info.state_dir.is_some()
+    }
+
+    fn run_due_deadlines(&mut self, host: &mut dyn PlatformHost) {
+        let now_ms = self.now_ms;
+        if self.prefs.flush_due_ms().is_some_and(|t| now_ms >= t) {
+            self.flush_prefs();
+        }
+        if self.git_status_pending
+            && !self.git_status_in_flight
+            && self.git_status_due_ms().is_none_or(|due| now_ms >= due)
+        {
+            self.git_status_pending = false;
+            self.refresh_git_workspace(host, true);
+        }
+        if self.toast.expire_if_needed(now_ms) {
+            self.mark_dirty();
+            host.request_redraw();
+        }
+        if let Some((_, _, exp)) = &self.notice {
+            if now_ms >= *exp {
+                self.notice = None;
+                self.mark_dirty_rect(self.layout.status_bar);
+                host.request_redraw();
+            }
+        }
+        if self.advance_caret_blink(now_ms) {
+            if self.confirm_modal.visible || self.palette.is_open() || self.context_menu.is_open() {
+                self.mark_dirty();
+            } else if self.find_bar.is_focused() {
+                self.mark_dirty_rect(self.layout.find_bar);
+            } else if self.goto_line.visible {
+                self.mark_dirty_rect(self.layout.goto_bar);
+            } else if self.sidebar.is_prompt_open() {
+                self.mark_dirty_rect(self.layout.sidebar);
+            } else if !self.sidebar.is_focused() && !self.viewport.last_caret_rect.is_empty()
+            {
+                // Sub-0.05 ms partial dirty-rect redraw for caret blink!
+                let r = self.viewport.last_caret_rect;
+                self.mark_dirty_rect(PixelRect::new(r.x - 4, r.y - 2, r.w + 8, r.h + 4));
+            } else {
+                self.mark_dirty();
+            }
+            host.request_redraw();
+        }
+    }
+
     /// Process a single platform-neutral `InputEvent`.
     pub fn handle_event(
         &mut self,
         event: InputEvent,
         rasterizer: &mut dyn GlyphRasterizer,
-        clipboard: &mut dyn Clipboard,
         host: &mut dyn PlatformHost,
     ) {
+        let focus_lost = matches!(
+            event,
+            InputEvent::FocusChanged(false) | InputEvent::WindowVisible(false)
+        );
+        let event = match event {
+            InputEvent::ScrollLines { dx, dy, x_px, y_px, mods } => {
+                let line = self.doc_metrics(rasterizer).line_height.max(1) as f32;
+                InputEvent::Scroll {
+                    dx_px: dx * line,
+                    dy_px: dy * line,
+                    x_px,
+                    y_px,
+                    mods,
+                }
+            }
+            other => other,
+        };
+        self.dispatch_event(event, rasterizer, host);
+        if focus_lost {
+            // Leaving the app is a natural save point: nothing waits on the batch timer.
+            self.flush_prefs();
+        }
+    }
+
+    fn dispatch_event(
+        &mut self,
+        event: InputEvent,
+        rasterizer: &mut dyn GlyphRasterizer,
+        host: &mut dyn PlatformHost,
+    ) {
+        // One clock read per event: everything this event does (edit timestamps, toast and
+        // notice expiry, blink phase) sees the same, current time.
+        self.now_ms = self.now_ms.max(host.now_ms());
+        let event = self.resolve_modifiers(event);
         if matches!(
             event,
             InputEvent::KeyDown { .. }
@@ -4664,9 +4990,38 @@ impl EditorApp {
         ) {
             self.last_activity_ms = None;
         }
-        if matches!(event, InputEvent::Tick { .. }) {
+        if matches!(event, InputEvent::Wake) {
+            self.drain_ipc(rasterizer, host);
             self.poll_update_worker(host);
             self.poll_git_workers(host);
+            // Every due deadline is handled here, whatever has focus, so `next_wakeup_ms` never
+            // reports a deadline in the past (which would spin the adapter's timer).
+            self.run_due_deadlines(host);
+        }
+        match &event {
+            InputEvent::WindowGeometry(geom) => {
+                self.set_pref(editor_platform::WINDOW_GEOMETRY_PREF_KEY, &geom.encode());
+                return;
+            }
+            InputEvent::WindowVisible(visible) => {
+                self.window_visible = *visible;
+                self.sync_fs_watch(host);
+                if *visible {
+                    // Catch up on changes missed while nothing was watched.
+                    self.handle_fs_changed(&[], host);
+                    self.mark_dirty();
+                    host.request_redraw();
+                } else {
+                    self.trim_idle_caches();
+                }
+                return;
+            }
+            InputEvent::WillTerminate => {
+                self.ipc = None;
+                self.handle_will_terminate(host);
+                return;
+            }
+            _ => {}
         }
         // Intercept keyboard & mouse when the custom in-app confirmation modal is open.
         if self.confirm_modal.visible {
@@ -4802,7 +5157,7 @@ impl EditorApp {
                         return;
                     }
                     let act = self.shortcuts.handle_key(key, mods, text.as_deref());
-                    self.handle_shortcuts_action(act, rasterizer, clipboard, host);
+                    self.handle_shortcuts_action(act, rasterizer, host);
                     return;
                 }
                 InputEvent::Scroll { dy_px, .. } => {
@@ -4819,7 +5174,7 @@ impl EditorApp {
                     ..
                 } => {
                     let act = self.shortcuts.handle_mouse_down(x_px, y_px);
-                    self.handle_shortcuts_action(act, rasterizer, clipboard, host);
+                    self.handle_shortcuts_action(act, rasterizer, host);
                     return;
                 }
                 InputEvent::Command(AppCommand::ShowShortcuts) => {
@@ -4837,7 +5192,7 @@ impl EditorApp {
                             | AppCommand::SelectAll
                     ) =>
                 {
-                    self.handle_command(cmd, rasterizer, clipboard, host);
+                    self.handle_command(cmd, rasterizer, host);
                     return;
                 }
                 InputEvent::Resize {
@@ -4850,14 +5205,7 @@ impl EditorApp {
                     self.mark_dirty();
                     return;
                 }
-                InputEvent::Tick { now_ms } => {
-                    self.now_ms = now_ms;
-                    if self.advance_caret_blink(now_ms) {
-                        self.mark_dirty();
-                        host.request_redraw();
-                    }
-                    return;
-                }
+                InputEvent::Wake => return,
                 _ => return,
             }
         }
@@ -4875,13 +5223,13 @@ impl EditorApp {
                                 | AppCommand::CommandPalette
                                 | AppCommand::ProjectSearch
                         ) {
-                            self.handle_command(cmd, rasterizer, clipboard, host);
+                            self.handle_command(cmd, rasterizer, host);
                             return;
                         }
                     }
                     self.caret_visible = true;
                     self.last_blink_ms = self.now_ms;
-                    let clip = clipboard.get_text();
+                    let clip = host.clipboard_get();
                     let (act, copied) = self.palette.handle_key(
                         self.fs.as_ref(),
                         key,
@@ -4890,9 +5238,9 @@ impl EditorApp {
                         clip.as_deref(),
                     );
                     if let Some(c) = copied {
-                        clipboard.set_text(&c);
+                        host.clipboard_set(&c);
                     }
-                    self.handle_palette_action(act, rasterizer, clipboard, host);
+                    self.handle_palette_action(act, rasterizer, host);
                     return;
                 }
                 InputEvent::MouseDown {
@@ -4902,7 +5250,7 @@ impl EditorApp {
                     ..
                 } => {
                     let act = self.palette.handle_click(self.fs.as_ref(), x_px, y_px);
-                    self.handle_palette_action(act, rasterizer, clipboard, host);
+                    self.handle_palette_action(act, rasterizer, host);
                     return;
                 }
                 InputEvent::MouseMove { x_px, y_px, .. } => {
@@ -4959,7 +5307,7 @@ impl EditorApp {
                             | AppCommand::ProjectSearch
                     ) =>
                 {
-                    self.handle_command(cmd, rasterizer, clipboard, host);
+                    self.handle_command(cmd, rasterizer, host);
                     return;
                 }
                 InputEvent::Resize {
@@ -4972,13 +5320,8 @@ impl EditorApp {
                     self.mark_dirty();
                     return;
                 }
-                InputEvent::Tick { now_ms } => {
-                    self.now_ms = now_ms;
-                    let mut need_redraw = self.palette.poll_background(self.fs.as_ref());
-                    if self.advance_caret_blink(now_ms) {
-                        need_redraw = true;
-                    }
-                    if need_redraw {
+                InputEvent::Wake => {
+                    if self.palette.poll_background(self.fs.as_ref()) {
                         self.mark_dirty();
                         host.request_redraw();
                     }
@@ -5008,22 +5351,8 @@ impl EditorApp {
                     // Releasing the right-click that opened the menu must NOT dismiss it!
                     return;
                 }
-                InputEvent::Tick { now_ms } => {
-                    // Keep the menu open across periodic ticks while still expiring notices/toasts.
-                    self.now_ms = now_ms;
-                    if self.toast.expire_if_needed(now_ms) {
-                        self.mark_dirty();
-                        host.request_redraw();
-                    }
-                    if let Some((_, _, exp)) = &self.notice {
-                        if now_ms >= *exp {
-                            self.notice = None;
-                            self.mark_dirty_rect(self.layout.status_bar);
-                            host.request_redraw();
-                        }
-                    }
-                    return;
-                }
+                // Timers keep the menu open (deadlines already ran above).
+                InputEvent::Wake => return,
                 InputEvent::Resize {
                     width_px,
                     height_px,
@@ -5052,7 +5381,7 @@ impl EditorApp {
                     self.mark_dirty();
                     host.request_redraw();
                     if let Some(a) = act {
-                        self.execute_context_menu_action(a, clipboard, host);
+                        self.execute_context_menu_action(a, host);
                     }
                     return;
                 }
@@ -5062,7 +5391,7 @@ impl EditorApp {
                     button: MouseButton::Right,
                     ..
                 } => {
-                    if !self.open_context_menu_at(x_px, y_px, host) {
+                    if !self.open_context_menu_at(x_px, y_px) {
                         self.close_context_menu();
                         host.set_cursor(CursorShape::Arrow);
                     }
@@ -5105,7 +5434,7 @@ impl EditorApp {
                     self.mark_dirty();
                     host.request_redraw();
                     if let Some(a) = act {
-                        self.execute_context_menu_action(a, clipboard, host);
+                        self.execute_context_menu_action(a, host);
                     }
                     return;
                 }
@@ -5177,14 +5506,14 @@ impl EditorApp {
                         md.scrollbar.clear_hover();
                     }
                     // Event-driven Hot Exit & session flush on focus loss (0.00% idle CPU).
-                    match self.sync_backups_now(host) {
+                    match self.sync_backups_now() {
                         Ok(_) => {}
                         Err(_) if self.any_buffer_dirty() => {
                             self.set_notice("Backup failed — save your changes", true);
                         }
                         Err(_) => {}
                     }
-                    self.save_session_if_changed(host);
+                    self.save_session_if_changed();
                     self.gc_undo_now();
                 } else {
                     self.caret_visible = true;
@@ -5207,39 +5536,14 @@ impl EditorApp {
             InputEvent::FsChanged(paths) => {
                 self.handle_fs_changed(&paths, host);
             }
-            InputEvent::Tick { now_ms } => {
-                self.now_ms = now_ms;
-                if self.toast.expire_if_needed(now_ms) {
-                    self.mark_dirty();
-                    host.request_redraw();
-                }
-                if let Some((_, _, exp)) = &self.notice {
-                    if now_ms >= *exp {
-                        self.notice = None;
-                        self.mark_dirty_rect(self.layout.status_bar);
-                        host.request_redraw();
-                    }
-                }
-                if self.advance_caret_blink(now_ms) {
-                    if self.find_bar.is_focused() {
-                        self.mark_dirty_rect(self.layout.find_bar);
-                    } else if self.goto_line.visible {
-                        self.mark_dirty_rect(self.layout.goto_bar);
-                    } else if self.sidebar.is_prompt_open() {
-                        self.mark_dirty_rect(self.layout.sidebar);
-                    } else if !self.sidebar.is_focused() && !self.viewport.last_caret_rect.is_empty()
-                    {
-                        // Sub-0.05 ms partial dirty-rect redraw for caret blink!
-                        let r = self.viewport.last_caret_rect;
-                        self.mark_dirty_rect(PixelRect::new(r.x - 4, r.y - 2, r.w + 8, r.h + 4));
-                    } else {
-                        self.mark_dirty();
-                    }
-                    host.request_redraw();
-                }
-            }
+            // Handled on entry.
+            InputEvent::Wake
+            | InputEvent::WindowGeometry(_)
+            | InputEvent::WindowVisible(_)
+            | InputEvent::WillTerminate
+            | InputEvent::ScrollLines { .. } => {}
             InputEvent::Command(cmd) => {
-                self.handle_command(cmd, rasterizer, clipboard, host);
+                self.handle_command(cmd, rasterizer, host);
             }
             InputEvent::KeyDown { key, mods, text } => {
                 self.caret_visible = true;
@@ -5248,7 +5552,7 @@ impl EditorApp {
                     self.cancel_drag(host);
                     return;
                 }
-                self.handle_key_down(key, mods, text.as_deref(), rasterizer, clipboard, host);
+                self.handle_key_down(key, mods, text.as_deref(), rasterizer, host);
             }
             InputEvent::MouseDown {
                 x_px,
@@ -5260,11 +5564,11 @@ impl EditorApp {
                 self.caret_visible = true;
                 self.last_blink_ms = self.now_ms;
                 if button == MouseButton::Left {
-                    self.handle_mouse_down(x_px, y_px, click_count, mods, rasterizer, clipboard, host);
+                    self.handle_mouse_down(x_px, y_px, click_count, mods, rasterizer, host);
                 } else if button == MouseButton::Right {
                     if self.drag.is_some() {
                         self.cancel_drag(host);
-                    } else if self.open_context_menu_at(x_px, y_px, host) {
+                    } else if self.open_context_menu_at(x_px, y_px) {
                         self.mark_dirty();
                         host.request_redraw();
                     }
@@ -5352,7 +5656,7 @@ impl EditorApp {
                     if self.drag.is_some() {
                         self.finish_drag(x_px, y_px, rasterizer, host);
                     } else if let Some(p) = path {
-                        self.handle_event(InputEvent::OpenPath(p), rasterizer, clipboard, host);
+                        self.handle_event(InputEvent::OpenPath(p), rasterizer, host);
                     }
                 }
             },
@@ -5728,23 +6032,10 @@ impl EditorApp {
             self.execute_pending_action(action, host);
             return;
         }
-        if self.use_in_app_modal {
-            self.pending_discard = Some(action);
-            self.confirm_modal.open(self.doc.file_name());
-            self.mark_dirty();
-            host.request_redraw();
-        } else {
-            let choice = host.confirm_discard(self.doc.file_name());
-            match choice {
-                ConfirmChoice::Save => {
-                    if self.save_current(host) {
-                        self.execute_pending_action(action, host);
-                    }
-                }
-                ConfirmChoice::Discard => self.execute_pending_action(action, host),
-                ConfirmChoice::Cancel => {}
-            }
-        }
+        self.pending_discard = Some(action);
+        self.confirm_modal.open(self.doc.file_name());
+        self.mark_dirty();
+        host.request_redraw();
     }
 
     fn resolve_confirm_modal(&mut self, choice: ConfirmChoice, host: &mut dyn PlatformHost) {
@@ -5757,7 +6048,7 @@ impl EditorApp {
                         Ok(report) => {
                             self.sync_clean_sibling_panes_for_active_path();
                             self.sync_active_buffer_meta();
-                            let _ = self.sync_backups_now(host);
+                            let _ = self.sync_backups_now();
                             self.gc_undo_now();
                             self.sync_title(host);
                             self.refresh_git_workspace(host, true);
@@ -5853,7 +6144,7 @@ impl EditorApp {
                         }
                     }
                     self.sync_active_buffer_meta();
-                    let _ = self.sync_backups_now(host);
+                    let _ = self.sync_backups_now();
                     self.gc_undo_now();
                     self.recompute_active_git_diff();
                     self.refresh_search();
@@ -5877,7 +6168,7 @@ impl EditorApp {
                 } else {
                     self.save_session(host);
                     self.trim_idle_caches();
-                    host.request_close_window();
+                    self.close_window(host);
                 }
             }
             PendingDiscardAction::Quit => {
@@ -5891,7 +6182,7 @@ impl EditorApp {
                     self.request_discard_or_run(PendingDiscardAction::Quit, host);
                 } else {
                     self.save_session(host);
-                    host.request_quit();
+                    self.request_quit(host);
                 }
             }
             PendingDiscardAction::DeletePath { path, is_dir } => {
@@ -5920,8 +6211,10 @@ impl EditorApp {
                 } else {
                     self.save_session(host);
                     self.gc_undo_now();
-                    host.relaunch_after_update(&target_app);
-                    host.request_quit();
+                    if let Some(services) = &self.services {
+                        services.relaunch_after_exit(&target_app);
+                    }
+                    self.request_quit(host);
                 }
             }
             PendingDiscardAction::ConfirmReplaceInFiles {
@@ -6038,7 +6331,7 @@ impl EditorApp {
                 let bytes = replaced.into_bytes();
                 let res = self
                     .fs
-                    .write_atomic(path, &mut |w| std::io::Write::write_all(w, &bytes));
+                    .write_atomic(path, false, &mut |w| std::io::Write::write_all(w, &bytes));
                 if res.is_ok() {
                     total_matches += count;
                     total_files += 1;
@@ -6085,7 +6378,12 @@ impl EditorApp {
         ) {
             return;
         }
-        if host.http_fetcher().is_none() {
+        // Only installs that can update themselves check (never dev builds or headless runs).
+        if self
+            .services
+            .as_ref()
+            .is_none_or(|s| s.update_target().is_err())
+        {
             return;
         }
         self.check_for_updates(false, host);
@@ -6107,7 +6405,7 @@ impl EditorApp {
             }
             return;
         }
-        let Some(fetcher) = host.http_fetcher() else {
+        let Some(services) = self.services.clone() else {
             if manual {
                 self.set_notice("Updates are unavailable in headless mode", true);
                 self.mark_dirty();
@@ -6115,12 +6413,22 @@ impl EditorApp {
             }
             return;
         };
+        let target = match services.update_target() {
+            Ok(t) => t,
+            Err(msg) => {
+                if manual {
+                    self.set_notice(msg, true);
+                    self.mark_dirty();
+                    host.request_redraw();
+                }
+                return;
+            }
+        };
 
         let now = editor_platform::update::unix_now_secs();
         self.last_update_check_secs = now;
-        host.save_pref("LastUpdateCheckEpoch", &now.to_string());
+        self.set_pref("LastUpdateCheckEpoch", &now.to_string());
 
-        let waker = host.main_loop_waker();
         let slot: Arc<std::sync::Mutex<Option<UpdateWorkerEvent>>> =
             Arc::new(std::sync::Mutex::new(None));
         let slot_bg = Arc::clone(&slot);
@@ -6133,20 +6441,19 @@ impl EditorApp {
         }
 
         std::thread::spawn(move || {
-            let res = fetcher(
-                editor_platform::RELEASE_MANIFEST_URL,
-                editor_platform::update::MAX_MANIFEST_BYTES,
-            )
-            .and_then(|bytes| editor_platform::check_manifest_bytes(&bytes));
+            let res = services
+                .http_get(
+                    editor_platform::RELEASE_MANIFEST_URL,
+                    editor_platform::update::MAX_MANIFEST_BYTES,
+                )
+                .and_then(|bytes| editor_platform::check_manifest_bytes(&bytes, target.asset_keys));
             if let Ok(mut guard) = slot_bg.lock() {
                 *guard = Some(UpdateWorkerEvent::CheckDone {
                     manual,
                     result: res,
                 });
             }
-            if let Some(w) = waker {
-                w();
-            }
+            services.wake();
         });
     }
 
@@ -6171,16 +6478,14 @@ impl EditorApp {
         if self.update_worker_slot.is_some() {
             return;
         }
-        let Some(fetcher) = host.http_fetcher() else {
+        let Some(services) = self.services.clone() else {
             self.set_notice("Updates are unavailable in headless mode", true);
             self.mark_dirty();
             host.request_redraw();
             return;
         };
-
-        #[cfg(target_os = "macos")]
-        let target_app = match editor_platform::update::resolve_updatable_macos_app() {
-            Ok(p) => p,
+        let target = match services.update_target() {
+            Ok(t) => t,
             Err(msg) => {
                 self.set_notice(msg, true);
                 self.mark_dirty();
@@ -6188,52 +6493,28 @@ impl EditorApp {
                 return;
             }
         };
-        #[cfg(not(target_os = "macos"))]
-        let target_app: PathBuf = {
-            let _ = (&info, &fetcher);
-            self.set_notice("In-app updates are currently supported on macOS only", true);
-            self.mark_dirty();
-            host.request_redraw();
-            return;
-        };
+        let slot: Arc<std::sync::Mutex<Option<UpdateWorkerEvent>>> =
+            Arc::new(std::sync::Mutex::new(None));
+        let slot_bg = Arc::clone(&slot);
+        self.update_worker_slot = Some(slot);
 
-        #[cfg(target_os = "macos")]
-        {
-            let waker = host.main_loop_waker();
-            let slot: Arc<std::sync::Mutex<Option<UpdateWorkerEvent>>> =
-                Arc::new(std::sync::Mutex::new(None));
-            let slot_bg = Arc::clone(&slot);
-            self.update_worker_slot = Some(slot);
+        self.set_notice(format!("Downloading editor v{}…", info.version), false);
+        self.mark_dirty();
+        host.request_redraw();
 
-            self.set_notice(format!("Downloading editor v{}…", info.version), false);
-            self.mark_dirty();
-            host.request_redraw();
-
-            std::thread::spawn(move || {
-                let res = fetcher(
-                    &info.asset_url,
-                    editor_platform::update::MAX_ARCHIVE_BYTES,
-                )
-                .and_then(|bytes| {
-                    editor_platform::update::install_macos_tar_gz(
-                        &bytes,
-                        &info.sha256,
-                        &info.version,
-                        &target_app,
-                    )
+        std::thread::spawn(move || {
+            let res = services
+                .http_get(&info.asset_url, editor_platform::update::MAX_ARCHIVE_BYTES)
+                .and_then(|bytes| services.install_update(&target, &bytes, &info));
+            if let Ok(mut guard) = slot_bg.lock() {
+                *guard = Some(UpdateWorkerEvent::InstallDone {
+                    version: info.version,
+                    target,
+                    result: res,
                 });
-                if let Ok(mut guard) = slot_bg.lock() {
-                    *guard = Some(UpdateWorkerEvent::InstallDone {
-                        version: info.version,
-                        target_app,
-                        result: res,
-                    });
-                }
-                if let Some(w) = waker {
-                    w();
-                }
-            });
-        }
+            }
+            services.wake();
+        });
     }
 
     fn poll_update_worker(&mut self, host: &mut dyn PlatformHost) {
@@ -6285,21 +6566,21 @@ impl EditorApp {
             },
             UpdateWorkerEvent::InstallDone {
                 version,
-                target_app,
+                target,
                 result,
             } => match result {
                 Ok(()) => {
                     self.available_update = None;
                     self.set_notice(format!("Updated to v{version} — restarting"), false);
                     let synced_ok = matches!(
-                        self.sync_backups_now(host),
+                        self.sync_backups_now(),
                         Ok(BackupSyncOutcome::AllBackedUp)
                     );
                     if !synced_ok {
                         if let Some(dirty_id) = self.first_dirty_buffer() {
                             self.activate_buffer(dirty_id, host);
                             self.request_discard_or_run(
-                                PendingDiscardAction::RestartForUpdate(target_app),
+                                PendingDiscardAction::RestartForUpdate(target),
                                 host,
                             );
                             return;
@@ -6307,8 +6588,10 @@ impl EditorApp {
                     }
                     self.save_session(host);
                     self.gc_undo_now();
-                    host.relaunch_after_update(&target_app);
-                    host.request_quit();
+                    if let Some(services) = &self.services {
+                        services.relaunch_after_exit(&target);
+                    }
+                    self.request_quit(host);
                 }
                 Err(e) => {
                     self.set_notice(format!("Update failed: {e}"), true);
@@ -6325,14 +6608,15 @@ impl EditorApp {
     /// submodules, nested repos, worktrees, and multi-repo parent folders accurately), falling
     /// back to the sidebar root's repository when no file is open.
     pub fn refresh_git_branch_sync(&mut self) {
+        let fs = self.fs.as_ref();
         let sidebar_repo = self
             .sidebar
             .root()
-            .and_then(editor_platform::git::discover_repo);
+            .and_then(|p| editor_platform::git::discover_repo(fs, p));
         let doc_repo = self
             .doc
             .path()
-            .and_then(editor_platform::git::discover_repo);
+            .and_then(|p| editor_platform::git::discover_repo(fs, p));
         let active_repo = doc_repo.or_else(|| sidebar_repo.clone());
 
         if self.sidebar_git_repo != sidebar_repo {
@@ -6343,7 +6627,7 @@ impl EditorApp {
         self.sidebar_git_repo = sidebar_repo;
 
         if let Some(ref repo) = active_repo {
-            self.git_branch = editor_platform::git::read_branch_label(&repo.git_dir);
+            self.git_branch = editor_platform::git::read_branch_label(fs, &repo.git_dir);
         } else {
             self.git_branch = None;
         }
@@ -6353,8 +6637,8 @@ impl EditorApp {
     fn on_active_doc_git_changed(&mut self, host: &mut dyn PlatformHost) {
         let prev_repo = self.active_git_repo.clone();
         self.refresh_git_branch_sync();
-        self.sync_git_dir_watch(host);
-        self.refresh_git_head_for_active_doc(host);
+        self.sync_fs_watch(host);
+        self.refresh_git_head_for_active_doc();
         if self.active_git_repo != prev_repo {
             if let Some(ref repo) = self.active_git_repo {
                 if !self.git_status.contains_repo(&repo.workdir) {
@@ -6373,9 +6657,9 @@ impl EditorApp {
         let prev_branch = self.git_branch.clone();
         let prev_active = self.active_git_repo.clone();
         self.refresh_git_branch_sync();
-        self.sync_git_dir_watch(host);
+        self.sync_fs_watch(host);
         if self.git_branch != prev_branch || self.active_git_repo != prev_active {
-            self.refresh_git_head_for_active_doc(host);
+            self.refresh_git_head_for_active_doc();
             self.mark_dirty_rect(self.layout.status_bar);
             host.request_redraw();
         }
@@ -6397,16 +6681,16 @@ impl EditorApp {
         if targets.is_empty() {
             return;
         }
-        let Some(waker) = host.main_loop_waker() else {
+        let Some(services) = self.services.clone() else {
             return;
         };
         if self.git_status_in_flight {
             self.git_status_pending = true;
             return;
         }
-        if !force_status
-            && self.now_ms.saturating_sub(self.last_git_status_ms) < self.git_status_cooldown_ms
-        {
+        if !force_status && self.git_status_due_ms().is_some_and(|due| self.now_ms < due) {
+            // Defer (never drop) the refresh; a `Wake` runs it once the cooldown elapses.
+            self.git_status_pending = true;
             return;
         }
         self.git_status_in_flight = true;
@@ -6422,6 +6706,7 @@ impl EditorApp {
         > = Arc::new(std::sync::Mutex::new(None));
         let slot_bg = Arc::clone(&slot);
         self.git_status_slot = Some(slot);
+        let fs = Arc::clone(&self.fs);
         std::thread::spawn(move || {
             let started = std::time::Instant::now();
             let mut results = Vec::with_capacity(targets.len());
@@ -6430,7 +6715,7 @@ impl EditorApp {
                     break;
                 }
                 if let Some(status) =
-                    editor_platform::git::query_status(&workdir, scope.as_deref())
+                    editor_platform::git::query_status(fs.as_ref(), services.as_ref(), &workdir, scope.as_deref())
                 {
                     results.push((workdir, status));
                 }
@@ -6440,12 +6725,12 @@ impl EditorApp {
             if let Ok(mut g) = slot_bg.lock() {
                 *g = Some((gen, results, elapsed_ms));
             }
-            waker();
+            services.wake();
         });
     }
 
     /// Fetch `HEAD` line hashes for the active document off-main-thread and compute live gutter diff.
-    pub fn refresh_git_head_for_active_doc(&mut self, host: &mut dyn PlatformHost) {
+    pub fn refresh_git_head_for_active_doc(&mut self) {
         let Some(path) = self.doc.path().map(Path::to_path_buf) else {
             self.git_head_path = None;
             self.git_head_hashes = None;
@@ -6460,13 +6745,13 @@ impl EditorApp {
         }
         // Always discover the innermost repository enclosing `path` so nested repos and submodules
         // diff against their own `HEAD` instead of failing against an enclosing outer repository.
-        let Some(repo) = editor_platform::git::discover_repo(&path) else {
+        let Some(repo) = editor_platform::git::discover_repo(self.fs.as_ref(), &path) else {
             self.git_head_path = Some(path);
             self.git_head_hashes = None;
             self.viewport.git_diff.clear();
             return;
         };
-        let Some(waker) = host.main_loop_waker() else {
+        let Some(services) = self.services.clone() else {
             if self.git_head_path.as_deref() != Some(path.as_path()) {
                 self.viewport.git_diff.clear();
             }
@@ -6483,14 +6768,15 @@ impl EditorApp {
         let slot_bg = Arc::clone(&slot);
         self.git_head_slot = Some(slot);
         let workdir = repo.workdir;
+        let fs = Arc::clone(&self.fs);
         std::thread::spawn(move || {
-            let hashes = editor_platform::git::read_head_file(&workdir, &path)
+            let hashes = editor_platform::git::read_head_file(fs.as_ref(), services.as_ref(), &workdir, &path)
                 .and_then(|bytes| editor_core::hash_lines_bytes(&bytes));
             if gen_ref.load(std::sync::atomic::Ordering::Acquire) == gen {
                 if let Ok(mut g) = slot_bg.lock() {
                     *g = Some((gen, path, hashes));
                 }
-                waker();
+                services.wake();
             }
         });
     }
@@ -6568,6 +6854,12 @@ impl EditorApp {
             self.mark_dirty();
             host.request_redraw();
         }
+    }
+
+    /// When the git status cooldown (adaptive: 4x the last query time) ends.
+    fn git_status_due_ms(&self) -> Option<u64> {
+        (self.last_git_status_ms != 0)
+            .then(|| self.last_git_status_ms + self.git_status_cooldown_ms)
     }
 
     fn poll_git_workers(&mut self, host: &mut dyn PlatformHost) {
@@ -6796,7 +7088,7 @@ impl EditorApp {
                     .components()
                     .any(|c| matches!(c.as_os_str().to_str(), Some("target" | "node_modules")));
                 let ignored_file = p.file_name().and_then(|n| n.to_str()).is_some_and(|n| {
-                    n == ".DS_Store" || n.ends_with(".editor.lock") || n.contains(".editor.tmp")
+                    n == ".DS_Store" || editor_platform::is_editor_temp(n)
                 });
                 if ignored_dir || ignored_file {
                     continue;
@@ -6828,7 +7120,7 @@ impl EditorApp {
         if git_meta_changed || any_changed {
             self.refresh_git_workspace(host, git_meta_changed);
             if git_meta_changed {
-                self.refresh_git_head_for_active_doc(host);
+                self.refresh_git_head_for_active_doc();
             }
         }
         if any_changed {
@@ -6865,21 +7157,16 @@ impl EditorApp {
             .and_then(|m| m.path.clone())
     }
 
-    fn copy_path_to_clipboard(
-        &mut self,
-        path: &Path,
-        relative: bool,
-        clipboard: &mut dyn Clipboard,
-    ) {
+    fn copy_path_to_clipboard(&mut self, path: &Path, relative: bool, host: &mut dyn PlatformHost) {
         if relative {
             if let Some(rel) = self.relative_path_in_workspace(path) {
-                clipboard.set_text(&display_path_string(&rel));
+                host.clipboard_set(&display_path_string(&rel));
                 self.set_notice("Copied relative path", false);
             } else {
                 self.set_notice("File is outside the open folder", true);
             }
         } else {
-            clipboard.set_text(&display_path_string(path));
+            host.clipboard_set(&display_path_string(path));
             self.set_notice("Copied path", false);
         }
     }
@@ -6889,15 +7176,20 @@ impl EditorApp {
             self.set_notice("File not found on disk", true);
             return;
         }
-        if let Err(e) = host.reveal_in_file_manager(path) {
+        let result = match &self.services {
+            Some(services) => services.reveal(path),
+            None => Err("Revealing files is unavailable here".to_string()),
+        };
+        if let Err(e) = result {
             self.set_notice(e, true);
+            host.request_redraw();
         }
     }
 
-    fn open_context_menu_at(&mut self, x_px: f32, y_px: f32, host: &dyn PlatformHost) -> bool {
+    fn open_context_menu_at(&mut self, x_px: f32, y_px: f32) -> bool {
         let xi = x_px.round() as i32;
         let yi = y_px.round() as i32;
-        let reveal_label = host.reveal_in_file_manager_label();
+        let reveal_label = self.conv.reveal_label;
         let mut entries: Vec<ContextMenuEntry> = Vec::new();
         let mut actions: Vec<ContextMenuAction> = Vec::new();
         let push_item = |entries: &mut Vec<ContextMenuEntry>,
@@ -7134,25 +7426,23 @@ impl EditorApp {
     fn execute_context_menu_action(
         &mut self,
         act: ContextMenuAction,
-        clipboard: &mut dyn Clipboard,
         host: &mut dyn PlatformHost,
     ) {
         match act {
             ContextMenuAction::SidebarNewFile => {
-                self.execute_sidebar_context_action(SidebarContextAction::NewFile, clipboard, host);
+                self.execute_sidebar_context_action(SidebarContextAction::NewFile, host);
             }
             ContextMenuAction::SidebarNewFolder => {
                 self.execute_sidebar_context_action(
                     SidebarContextAction::NewFolder,
-                    clipboard,
                     host,
                 );
             }
             ContextMenuAction::SidebarRename => {
-                self.execute_sidebar_context_action(SidebarContextAction::Rename, clipboard, host);
+                self.execute_sidebar_context_action(SidebarContextAction::Rename, host);
             }
             ContextMenuAction::SidebarDelete => {
-                self.execute_sidebar_context_action(SidebarContextAction::Delete, clipboard, host);
+                self.execute_sidebar_context_action(SidebarContextAction::Delete, host);
             }
             ContextMenuAction::RevealPath(path) => {
                 self.reveal_path_in_file_manager(&path, host);
@@ -7160,12 +7450,12 @@ impl EditorApp {
                 host.request_redraw();
             }
             ContextMenuAction::CopyPath(path) => {
-                self.copy_path_to_clipboard(&path, false, clipboard);
+                self.copy_path_to_clipboard(&path, false, host);
                 self.mark_dirty();
                 host.request_redraw();
             }
             ContextMenuAction::CopyRelativePath(path) => {
-                self.copy_path_to_clipboard(&path, true, clipboard);
+                self.copy_path_to_clipboard(&path, true, host);
                 self.mark_dirty();
                 host.request_redraw();
             }
@@ -7188,7 +7478,6 @@ impl EditorApp {
     fn execute_sidebar_context_action(
         &mut self,
         act: SidebarContextAction,
-        clipboard: &mut dyn Clipboard,
         host: &mut dyn PlatformHost,
     ) {
         if !self.sidebar.is_visible() {
@@ -7224,14 +7513,14 @@ impl EditorApp {
                     .map(|r| r.path.clone())
                     .or_else(|| self.sidebar.root().map(Path::to_path_buf));
                 if let Some(path) = target {
-                    self.copy_path_to_clipboard(&path, false, clipboard);
+                    self.copy_path_to_clipboard(&path, false, host);
                 } else {
                     self.set_notice("Select a file or folder first", true);
                 }
             }
             SidebarContextAction::CopyRelativePath => {
                 if let Some(path) = self.sidebar.selected_row().map(|r| r.path.clone()) {
-                    self.copy_path_to_clipboard(&path, true, clipboard);
+                    self.copy_path_to_clipboard(&path, true, host);
                 } else {
                     self.set_notice("Select a file or folder first", true);
                 }
@@ -7464,7 +7753,7 @@ impl EditorApp {
                     false
                 } else if let Err(e) = self
                     .fs
-                    .write_atomic(path, &mut |w| w.write_all(content))
+                    .write_atomic(path, false, &mut |w| w.write_all(content))
                 {
                     self.show_toast(format!("Restore failed: {e}"), false, true);
                     false
@@ -7523,7 +7812,7 @@ impl EditorApp {
                 if self.fs.stat(path).is_ok() {
                     self.show_toast("Cannot redo: file already exists", false, true);
                     false
-                } else if let Err(e) = self.fs.write_atomic(path, &mut |_| Ok(())) {
+                } else if let Err(e) = self.fs.write_atomic(path, false, &mut |_| Ok(())) {
                     self.show_toast(format!("Redo failed: {e}"), false, true);
                     false
                 } else {
@@ -7535,7 +7824,7 @@ impl EditorApp {
                 }
             }
             FsOp::CreateFolder { path } => {
-                if let Err(e) = self.fs.create_dir(path) {
+                if let Err(e) = self.fs.create_dir(path, false) {
                     self.show_toast(format!("Redo failed: {e}"), false, true);
                     false
                 } else {
@@ -7663,7 +7952,7 @@ impl EditorApp {
                 if self.fs.stat(&dst).is_ok() {
                     self.show_toast(format!("{name} already exists"), false, true);
                 } else {
-                    match self.fs.write_atomic(&dst, &mut |_w| Ok(())) {
+                    match self.fs.write_atomic(&dst, false, &mut |_w| Ok(())) {
                         Ok(_) => {
                             let _ = self.sidebar.refresh_dir(self.fs.as_ref(), &parent);
                             self.palette.invalidate_file_index();
@@ -7681,7 +7970,7 @@ impl EditorApp {
             }
             SidebarPromptKind::NewFolder { parent } => {
                 let dst = parent.join(name);
-                match self.fs.create_dir(&dst) {
+                match self.fs.create_dir(&dst, false) {
                     Ok(()) => {
                         let _ = self.sidebar.refresh_dir(self.fs.as_ref(), &parent);
                         self.palette.invalidate_file_index();
@@ -7786,7 +8075,7 @@ impl EditorApp {
             }
         }
         if self.session_store.remap_paths(from, to, is_dir) {
-            self.save_session_if_changed(host);
+            self.save_session_if_changed();
         }
         if self.draft_store.remap_paths(from, to, is_dir) {
             if let Some(ref sd) = self.state_dir {
@@ -7877,7 +8166,7 @@ impl EditorApp {
                 // Saving NEVER removes a Kept tab from `open` or `pinned`!
                 self.sync_clean_sibling_panes_for_active_path();
                 self.sync_active_buffer_meta();
-                let _ = self.sync_backups_now(host);
+                let _ = self.sync_backups_now();
                 self.gc_undo_now();
                 self.sync_title(host);
                 self.refresh_git_workspace(host, true);
@@ -7912,8 +8201,8 @@ impl EditorApp {
                 self.working_set.set_undo_sig(self.active_buf_id, (0, false, 0));
                 self.sync_active_buffer_meta();
                 self.working_set.graduate_preview(self.active_buf_id);
-                let _ = self.sync_backups_now(host);
-                self.save_session_if_changed(host);
+                let _ = self.sync_backups_now();
+                self.save_session_if_changed();
                 self.gc_undo_now();
                 self.sync_title(host);
                 self.sidebar.refresh(self.fs.as_ref());
@@ -7923,7 +8212,7 @@ impl EditorApp {
                     }
                 }
                 self.refresh_git_workspace(host, true);
-                self.refresh_git_head_for_active_doc(host);
+                self.refresh_git_head_for_active_doc();
                 self.set_notice("Saved", false);
                 host.request_redraw();
                 true
@@ -7978,10 +8267,7 @@ impl EditorApp {
         }
     }
 
-    fn palette_command_entries(
-        &self,
-        host: &dyn PlatformHost,
-    ) -> Vec<editor_render::PaletteCommandEntry> {
+    fn palette_command_entries(&self) -> Vec<editor_render::PaletteCommandEntry> {
         let mut entries = Vec::with_capacity(76);
         for item in self.keymap.to_display_items() {
             if !item.runnable || item.id == "command-palette" {
@@ -8013,7 +8299,7 @@ impl EditorApp {
         if self.doc.path().is_some() || self.sidebar.root().is_some() {
             entries.push(editor_render::PaletteCommandEntry {
                 id: "reveal-in-file-manager".to_string(),
-                title: host.reveal_in_file_manager_label().to_string(),
+                title: self.conv.reveal_label.to_string(),
                 category: "File & Navigation".to_string(),
                 shortcut: String::new(),
             });
@@ -8092,7 +8378,6 @@ impl EditorApp {
         &mut self,
         act: PaletteAction,
         rasterizer: &mut dyn GlyphRasterizer,
-        clipboard: &mut dyn Clipboard,
         host: &mut dyn PlatformHost,
     ) {
         match act {
@@ -8139,12 +8424,11 @@ impl EditorApp {
             }
             PaletteAction::RunCommand(id) => {
                 if let Some(cmd) = self.keymap.command_for_id(&id) {
-                    self.handle_command(cmd, rasterizer, clipboard, host);
+                    self.handle_command(cmd, rasterizer, host);
                 } else {
                     let _ = self.execute_ipc(
                         &editor_platform::ipc::IpcCommand::Action(id),
                         rasterizer,
-                        clipboard,
                         host,
                     );
                 }
@@ -8251,7 +8535,6 @@ impl EditorApp {
         &mut self,
         act: ShortcutsAction,
         rasterizer: &mut dyn GlyphRasterizer,
-        clipboard: &mut dyn Clipboard,
         host: &mut dyn PlatformHost,
     ) {
         match act {
@@ -8262,7 +8545,7 @@ impl EditorApp {
             }
             ShortcutsAction::RunAction(id) => {
                 let cmd = editor_platform::ipc::IpcCommand::Action(id.to_string());
-                let _ = self.execute_ipc(&cmd, rasterizer, clipboard, host);
+                let _ = self.execute_ipc(&cmd, rasterizer, host);
                 self.mark_dirty();
                 host.request_redraw();
             }
@@ -8297,9 +8580,22 @@ impl EditorApp {
         &mut self,
         cmd: AppCommand,
         rasterizer: &mut dyn GlyphRasterizer,
-        clipboard: &mut dyn Clipboard,
         host: &mut dyn PlatformHost,
     ) {
+        // A command from the menu bar while the window is closed or hidden brings it back,
+        // unless it makes sense without a window.
+        if !self.window_visible
+            && !matches!(
+                cmd,
+                AppCommand::Quit
+                    | AppCommand::CloseWindow
+                    | AppCommand::CheckForUpdates
+                    | AppCommand::SetTheme(_)
+                    | AppCommand::ToggleSyntaxStyle
+            )
+        {
+            host.show_window();
+        }
         match cmd {
             AppCommand::NewFile | AppCommand::NewTab => {
                 self.sidebar.set_focused(false);
@@ -8309,7 +8605,7 @@ impl EditorApp {
                 if self.is_split() && !self.zoomed {
                     self.request_close_active_pane(host);
                 } else if self.is_initial_empty_untitled() {
-                    self.handle_command(AppCommand::CloseWindow, rasterizer, clipboard, host);
+                    self.handle_command(AppCommand::CloseWindow, rasterizer, host);
                 } else {
                     let cur = self.active_buf_id;
                     self.request_close_buffer(cur, host);
@@ -8318,23 +8614,23 @@ impl EditorApp {
             AppCommand::CloseWindow => {
                 if let Some(dirty_id) = self.first_dirty_buffer() {
                     if matches!(
-                        self.sync_backups_now(host),
+                        self.sync_backups_now(),
                         Ok(BackupSyncOutcome::AllBackedUp)
                     ) {
                         self.save_session(host);
                         self.gc_undo_now();
                         self.trim_idle_caches();
-                        host.request_close_window();
+                        self.close_window(host);
                     } else {
                         self.activate_buffer(dirty_id, host);
                         self.request_discard_or_run(PendingDiscardAction::CloseWindow, host);
                     }
                 } else {
-                    let _ = self.sync_backups_now(host);
+                    let _ = self.sync_backups_now();
                     self.save_session(host);
                     self.gc_undo_now();
                     self.trim_idle_caches();
-                    host.request_close_window();
+                    self.close_window(host);
                 }
             }
             AppCommand::OpenFile => {
@@ -8387,18 +8683,18 @@ impl EditorApp {
                 if let Some(inp) = self.active_text_input_mut() {
                     if inp.has_selection() {
                         let s = inp.selected_text().to_string();
-                        clipboard.set_text(&s);
+                        host.clipboard_set(&s);
                     }
                     return;
                 }
                 if !self.extra_cursors.is_empty() {
                     if let Some(joined) = self.multi_cursor_selected_text() {
-                        clipboard.set_text(&joined);
+                        host.clipboard_set(&joined);
                     }
                     return;
                 }
                 if let Some(text) = self.selected_text() {
-                    clipboard.set_text(&text);
+                    host.clipboard_set(&text);
                 }
             }
             AppCommand::Cut => {
@@ -8408,7 +8704,7 @@ impl EditorApp {
                 if let Some(inp) = self.active_text_input_mut() {
                     if inp.has_selection() {
                         let s = inp.selected_text().to_string();
-                        clipboard.set_text(&s);
+                        host.clipboard_set(&s);
                         inp.delete_selection();
                         if in_shortcuts {
                             self.shortcuts.refresh_filter();
@@ -8424,13 +8720,13 @@ impl EditorApp {
                 }
                 if !self.extra_cursors.is_empty() {
                     if let Some(joined) = self.multi_cursor_selected_text() {
-                        clipboard.set_text(&joined);
+                        host.clipboard_set(&joined);
                         self.multi_cursor_apply_text("", rasterizer, host);
                     }
                     return;
                 }
                 if let Some(text) = self.selected_text() {
-                    clipboard.set_text(&text);
+                    host.clipboard_set(&text);
                     let (a, b) = self.selection().unwrap();
                     if let Ok(pos) = self.doc.edit(a, b - a, "", self.now_ms, false) {
                         self.caret = pos;
@@ -8443,7 +8739,7 @@ impl EditorApp {
                 let in_shortcuts = self.shortcuts.visible;
                 let in_find = self.find_bar.visible && self.find_bar.find_input.focused;
                 let in_palette_query = self.palette.is_open() && !self.palette.replace_input.focused;
-                if let Some(clip) = clipboard.get_text() {
+                if let Some(clip) = host.clipboard_get() {
                     if let Some(inp) = self.active_text_input_mut() {
                         inp.insert_str(&clip);
                         if in_shortcuts {
@@ -8534,7 +8830,7 @@ impl EditorApp {
                 self.goto_line.close();
                 self.sidebar.set_focused(false);
                 self.palette.set_async_runtime(
-                    host.main_loop_waker().map(|w| (Arc::clone(&self.fs), w)),
+                    self.services.clone().map(|w| (Arc::clone(&self.fs), w)),
                 );
                 let root = self
                     .sidebar
@@ -8553,7 +8849,7 @@ impl EditorApp {
                 self.shortcuts.close();
                 self.pins_overlay.close();
                 self.sidebar.set_focused(false);
-                let entries = self.palette_command_entries(host);
+                let entries = self.palette_command_entries();
                 self.palette.open_commands(entries);
                 self.mark_dirty();
                 host.request_redraw();
@@ -8563,7 +8859,7 @@ impl EditorApp {
                 self.goto_line.close();
                 self.sidebar.set_focused(false);
                 self.palette.set_async_runtime(
-                    host.main_loop_waker().map(|w| (Arc::clone(&self.fs), w)),
+                    self.services.clone().map(|w| (Arc::clone(&self.fs), w)),
                 );
                 let seed = self.selected_text();
                 let root = self
@@ -8785,21 +9081,21 @@ impl EditorApp {
             AppCommand::Quit => {
                 if let Some(dirty_id) = self.first_dirty_buffer() {
                     if matches!(
-                        self.sync_backups_now(host),
+                        self.sync_backups_now(),
                         Ok(BackupSyncOutcome::AllBackedUp)
                     ) {
                         self.save_session(host);
                         self.gc_undo_now();
-                        host.request_quit();
+                        self.request_quit(host);
                     } else {
                         self.activate_buffer(dirty_id, host);
                         self.request_discard_or_run(PendingDiscardAction::Quit, host);
                     }
                 } else {
-                    let _ = self.sync_backups_now(host);
+                    let _ = self.sync_backups_now();
                     self.save_session(host);
                     self.gc_undo_now();
-                    host.request_quit();
+                    self.request_quit(host);
                 }
             }
         }
@@ -8811,18 +9107,17 @@ impl EditorApp {
         mods: Modifiers,
         text: Option<&str>,
         rasterizer: &mut dyn GlyphRasterizer,
-        clipboard: &mut dyn Clipboard,
         host: &mut dyn PlatformHost,
     ) {
         // 1. Context-scoped shortcut dispatch via single-source-of-truth `self.keymap`.
         if self.find_bar.visible {
             if let Some(cmd) = self.keymap.resolve(KeyScope::FindBar, key, mods) {
-                self.handle_command(cmd, rasterizer, clipboard, host);
+                self.handle_command(cmd, rasterizer, host);
                 return;
             }
         }
         if let Some(cmd) = self.keymap.resolve(KeyScope::Global, key, mods) {
-            self.handle_command(cmd, rasterizer, clipboard, host);
+            self.handle_command(cmd, rasterizer, host);
             return;
         }
 
@@ -8855,13 +9150,13 @@ impl EditorApp {
                 host.request_redraw();
                 return;
             }
-            let clip = clipboard.get_text();
+            let clip = host.clipboard_get();
             let (_, copied) = self
                 .goto_line
                 .input
                 .handle_key(key, mods, text, clip.as_deref());
             if let Some(c) = copied {
-                clipboard.set_text(&c);
+                host.clipboard_set(&c);
             }
             self.mark_dirty();
             host.request_redraw();
@@ -8921,14 +9216,14 @@ impl EditorApp {
                 }
                 return;
             }
-            let clip = clipboard.get_text();
+            let clip = host.clipboard_get();
             if self.find_bar.find_input.focused {
                 let (changed, copied) = self
                     .find_bar
                     .find_input
                     .handle_key(key, mods, text, clip.as_deref());
                 if let Some(c) = copied {
-                    clipboard.set_text(&c);
+                    host.clipboard_set(&c);
                 }
                 if changed {
                     self.refresh_search();
@@ -8942,7 +9237,7 @@ impl EditorApp {
                     .replace_input
                     .handle_key(key, mods, text, clip.as_deref());
                 if let Some(c) = copied {
-                    clipboard.set_text(&c);
+                    host.clipboard_set(&c);
                 }
             }
             self.mark_dirty();
@@ -8952,12 +9247,12 @@ impl EditorApp {
 
         // Route to Sidebar inline prompt (New File / New Folder / Rename) when active.
         if self.sidebar.is_prompt_open() {
-            let clip = clipboard.get_text();
+            let clip = host.clipboard_get();
             let (act, copied) =
                 self.sidebar
                     .handle_prompt_key(key, mods, text, clip.as_deref());
             if let Some(c) = copied {
-                clipboard.set_text(&c);
+                host.clipboard_set(&c);
             }
             match act {
                 SidebarPromptAction::None => {}
@@ -8977,7 +9272,7 @@ impl EditorApp {
             // Scoped sidebar Undo / Redo (`⌘Z` / `⇧⌘Z`): reverts sidebar FS ops without touching open files!
             if let Some(cmd) = self.keymap.resolve(KeyScope::Document, key, mods) {
                 if matches!(cmd, AppCommand::Undo | AppCommand::Redo) {
-                    self.handle_command(cmd, rasterizer, clipboard, host);
+                    self.handle_command(cmd, rasterizer, host);
                     return;
                 }
             }
@@ -9025,21 +9320,18 @@ impl EditorApp {
                 SidebarAction::StartNewFile => {
                     self.execute_sidebar_context_action(
                         SidebarContextAction::NewFile,
-                        clipboard,
                         host,
                     );
                 }
                 SidebarAction::StartNewFolder => {
                     self.execute_sidebar_context_action(
                         SidebarContextAction::NewFolder,
-                        clipboard,
                         host,
                     );
                 }
                 SidebarAction::StartRename => {
                     self.execute_sidebar_context_action(
                         SidebarContextAction::Rename,
-                        clipboard,
                         host,
                     );
                 }
@@ -9059,10 +9351,10 @@ impl EditorApp {
             return;
         }
 
-        // Document-scoped shortcuts (Undo/Redo, clipboard, comment, duplicate/delete/move line)
+        // Document-scoped shortcuts (Undo/Redo, comment, duplicate/delete/move line)
         // dispatched via the same unified `self.keymap`!
         if let Some(cmd) = self.keymap.resolve(KeyScope::Document, key, mods) {
-            self.handle_command(cmd, rasterizer, clipboard, host);
+            self.handle_command(cmd, rasterizer, host);
             return;
         }
 
@@ -9070,7 +9362,7 @@ impl EditorApp {
         if self.vim.enabled {
             let vim_act = self.vim.handle_key(key, mods, text);
             if vim_act != crate::vim::VimAction::PassThrough {
-                self.execute_vim_action(vim_act, rasterizer, clipboard, host);
+                self.execute_vim_action(vim_act, rasterizer, host);
                 return;
             }
         }
@@ -10508,7 +10800,7 @@ impl EditorApp {
                 .get_meta(self.active_buf_id)
                 .is_some_and(|m| m.draft_id.is_some())
         {
-            let _ = self.sync_backups_now(host);
+            let _ = self.sync_backups_now();
             self.gc_undo_now();
         }
         self.recompute_active_git_diff();
@@ -10680,7 +10972,6 @@ impl EditorApp {
         click_count: u8,
         mods: Modifiers,
         rasterizer: &mut dyn GlyphRasterizer,
-        clipboard: &mut dyn Clipboard,
         host: &mut dyn PlatformHost,
     ) {
         let scale = self.framebuffer.scale;
@@ -11046,7 +11337,7 @@ impl EditorApp {
                         return;
                     }
                     MarkdownHitKind::CodeCopy { open_line } => {
-                        self.copy_markdown_code_block(open_line, clipboard, host);
+                        self.copy_markdown_code_block(open_line, host);
                         return;
                     }
                     MarkdownHitKind::CodeToggleWrap { .. } => {
@@ -12033,7 +12324,6 @@ impl EditorApp {
         &mut self,
         cmd: &editor_platform::ipc::IpcCommand,
         rasterizer: &mut dyn GlyphRasterizer,
-        clipboard: &mut dyn Clipboard,
         host: &mut dyn PlatformHost,
     ) -> (editor_platform::ipc::IpcReply, bool, bool) {
         use editor_platform::ipc::{IpcCommand, IpcReply};
@@ -12043,7 +12333,6 @@ impl EditorApp {
                 self.handle_event(
                     InputEvent::OpenPath(path.clone()),
                     rasterizer,
-                    clipboard,
                     host,
                 );
                 (IpcReply::Json(self.status_json()), true, false)
@@ -12149,16 +12438,16 @@ impl EditorApp {
                         }
                         self.sync_clean_sibling_panes_for_active_path();
                         self.sync_active_buffer_meta();
-                        let _ = self.sync_backups_now(host);
+                        let _ = self.sync_backups_now();
                         if is_save_as {
-                            self.save_session_if_changed(host);
+                            self.save_session_if_changed();
                         }
                         self.gc_undo_now();
                         self.sync_title(host);
                         self.sidebar.refresh(self.fs.as_ref());
                         self.refresh_git_workspace(host, true);
                         if is_save_as {
-                            self.refresh_git_head_for_active_doc(host);
+                            self.refresh_git_head_for_active_doc();
                         }
                         self.set_notice(format!("Saved ({})", rep.method.as_str()), false);
                         host.request_redraw();
@@ -12182,14 +12471,14 @@ impl EditorApp {
             IpcCommand::Action(name) => {
                 let mut activate = false;
                 match name.as_str() {
-                    "new" => self.handle_command(AppCommand::NewFile, rasterizer, clipboard, host),
-                    "new-tab" => self.handle_command(AppCommand::NewTab, rasterizer, clipboard, host),
-                    "close-tab" => self.handle_command(AppCommand::CloseTab, rasterizer, clipboard, host),
+                    "new" => self.handle_command(AppCommand::NewFile, rasterizer, host),
+                    "new-tab" => self.handle_command(AppCommand::NewTab, rasterizer, host),
+                    "close-tab" => self.handle_command(AppCommand::CloseTab, rasterizer, host),
                     "close-window" => {
-                        self.handle_command(AppCommand::CloseWindow, rasterizer, clipboard, host)
+                        self.handle_command(AppCommand::CloseWindow, rasterizer, host)
                     }
                     "pin" | "pin-file" | "toggle-pin" => {
-                        self.handle_command(AppCommand::TogglePin, rasterizer, clipboard, host)
+                        self.handle_command(AppCommand::TogglePin, rasterizer, host)
                     }
                     "unpin" => {
                         let id = self.active_buf_id;
@@ -12199,72 +12488,71 @@ impl EditorApp {
                     }
                     "pinned-files" | "pins" => {
                         activate = true;
-                        self.handle_command(AppCommand::ShowPins, rasterizer, clipboard, host);
+                        self.handle_command(AppCommand::ShowPins, rasterizer, host);
                     }
-                    "next-tab" => self.handle_command(AppCommand::NextTab, rasterizer, clipboard, host),
-                    "prev-tab" => self.handle_command(AppCommand::PrevTab, rasterizer, clipboard, host),
+                    "next-tab" => self.handle_command(AppCommand::NextTab, rasterizer, host),
+                    "prev-tab" => self.handle_command(AppCommand::PrevTab, rasterizer, host),
                     "last-buffer" => {
-                        self.handle_command(AppCommand::ToggleLastBuffer, rasterizer, clipboard, host)
+                        self.handle_command(AppCommand::ToggleLastBuffer, rasterizer, host)
                     }
                     "zoom" | "zoom-pane" | "toggle-zoom" => {
-                        self.handle_command(AppCommand::ToggleZoomPane, rasterizer, clipboard, host)
+                        self.handle_command(AppCommand::ToggleZoomPane, rasterizer, host)
                     }
                     "only-pane" => {
-                        self.handle_command(AppCommand::OnlyActivePane, rasterizer, clipboard, host)
+                        self.handle_command(AppCommand::OnlyActivePane, rasterizer, host)
                     }
-                    "jump-pin-1" => self.handle_command(AppCommand::JumpPin(1), rasterizer, clipboard, host),
-                    "jump-pin-2" => self.handle_command(AppCommand::JumpPin(2), rasterizer, clipboard, host),
-                    "jump-pin-3" => self.handle_command(AppCommand::JumpPin(3), rasterizer, clipboard, host),
-                    "jump-pin-4" => self.handle_command(AppCommand::JumpPin(4), rasterizer, clipboard, host),
-                    "jump-pin-5" => self.handle_command(AppCommand::JumpPin(5), rasterizer, clipboard, host),
-                    "jump-pin-6" => self.handle_command(AppCommand::JumpPin(6), rasterizer, clipboard, host),
-                    "jump-pin-7" => self.handle_command(AppCommand::JumpPin(7), rasterizer, clipboard, host),
-                    "jump-pin-8" => self.handle_command(AppCommand::JumpPin(8), rasterizer, clipboard, host),
-                    "jump-pin-9" => self.handle_command(AppCommand::JumpPin(9), rasterizer, clipboard, host),
+                    "jump-pin-1" => self.handle_command(AppCommand::JumpPin(1), rasterizer, host),
+                    "jump-pin-2" => self.handle_command(AppCommand::JumpPin(2), rasterizer, host),
+                    "jump-pin-3" => self.handle_command(AppCommand::JumpPin(3), rasterizer, host),
+                    "jump-pin-4" => self.handle_command(AppCommand::JumpPin(4), rasterizer, host),
+                    "jump-pin-5" => self.handle_command(AppCommand::JumpPin(5), rasterizer, host),
+                    "jump-pin-6" => self.handle_command(AppCommand::JumpPin(6), rasterizer, host),
+                    "jump-pin-7" => self.handle_command(AppCommand::JumpPin(7), rasterizer, host),
+                    "jump-pin-8" => self.handle_command(AppCommand::JumpPin(8), rasterizer, host),
+                    "jump-pin-9" => self.handle_command(AppCommand::JumpPin(9), rasterizer, host),
                     "reload" => {
-                        self.handle_command(AppCommand::Reload, rasterizer, clipboard, host)
+                        self.handle_command(AppCommand::Reload, rasterizer, host)
                     }
-                    "save" => self.handle_command(AppCommand::Save, rasterizer, clipboard, host),
-                    "undo" => self.handle_command(AppCommand::Undo, rasterizer, clipboard, host),
-                    "redo" => self.handle_command(AppCommand::Redo, rasterizer, clipboard, host),
-                    "cut" => self.handle_command(AppCommand::Cut, rasterizer, clipboard, host),
-                    "copy" => self.handle_command(AppCommand::Copy, rasterizer, clipboard, host),
-                    "paste" => self.handle_command(AppCommand::Paste, rasterizer, clipboard, host),
+                    "save" => self.handle_command(AppCommand::Save, rasterizer, host),
+                    "undo" => self.handle_command(AppCommand::Undo, rasterizer, host),
+                    "redo" => self.handle_command(AppCommand::Redo, rasterizer, host),
+                    "cut" => self.handle_command(AppCommand::Cut, rasterizer, host),
+                    "copy" => self.handle_command(AppCommand::Copy, rasterizer, host),
+                    "paste" => self.handle_command(AppCommand::Paste, rasterizer, host),
                     "select-all" => {
-                        self.handle_command(AppCommand::SelectAll, rasterizer, clipboard, host)
+                        self.handle_command(AppCommand::SelectAll, rasterizer, host)
                     }
                     "select-next-occurrence" => self.handle_command(
                         AppCommand::SelectNextOccurrence,
                         rasterizer,
-                        clipboard,
                         host,
                     ),
                     "find" => {
                         activate = true;
-                        self.handle_command(AppCommand::Find, rasterizer, clipboard, host);
+                        self.handle_command(AppCommand::Find, rasterizer, host);
                     }
                     "replace" => {
                         activate = true;
-                        self.handle_command(AppCommand::Replace, rasterizer, clipboard, host);
+                        self.handle_command(AppCommand::Replace, rasterizer, host);
                     }
                     "goto-line" => {
                         activate = true;
-                        self.handle_command(AppCommand::GoToLine, rasterizer, clipboard, host);
+                        self.handle_command(AppCommand::GoToLine, rasterizer, host);
                     }
                     "quick-open" => {
                         activate = true;
-                        self.handle_command(AppCommand::QuickOpen, rasterizer, clipboard, host);
+                        self.handle_command(AppCommand::QuickOpen, rasterizer, host);
                     }
                     "command-palette" => {
                         activate = true;
-                        self.handle_command(AppCommand::CommandPalette, rasterizer, clipboard, host);
+                        self.handle_command(AppCommand::CommandPalette, rasterizer, host);
                     }
                     "project-search" => {
                         activate = true;
-                        self.handle_command(AppCommand::ProjectSearch, rasterizer, clipboard, host);
+                        self.handle_command(AppCommand::ProjectSearch, rasterizer, host);
                     }
                     "toggle-wrap" => {
-                        self.handle_command(AppCommand::ToggleWrap, rasterizer, clipboard, host)
+                        self.handle_command(AppCommand::ToggleWrap, rasterizer, host)
                     }
                     "toggle-auto-pairs" => {
                         self.auto_pairs = !self.auto_pairs;
@@ -12281,15 +12569,14 @@ impl EditorApp {
                         host.request_redraw();
                     }
                     "toggle-sidebar" => {
-                        self.handle_command(AppCommand::ToggleSidebar, rasterizer, clipboard, host)
+                        self.handle_command(AppCommand::ToggleSidebar, rasterizer, host)
                     }
                     "focus-sidebar" => {
-                        self.handle_command(AppCommand::FocusSidebar, rasterizer, clipboard, host)
+                        self.handle_command(AppCommand::FocusSidebar, rasterizer, host)
                     }
                     "toggle-sidebar-side" => self.handle_command(
                         AppCommand::ToggleSidebarSide,
                         rasterizer,
-                        clipboard,
                         host,
                     ),
                     "sidebar-left" => self.set_sidebar_side(SidebarSide::Left, host),
@@ -12299,20 +12586,18 @@ impl EditorApp {
                     "sidebar-new-file" => {
                         self.execute_sidebar_context_action(
                             SidebarContextAction::NewFile,
-                            clipboard,
                             host,
                         );
                     }
                     "sidebar-new-folder" => {
                         self.execute_sidebar_context_action(
                             SidebarContextAction::NewFolder,
-                            clipboard,
                             host,
                         );
                     }
                     "copy-path" => {
                         if let Some(p) = self.doc.path().map(Path::to_path_buf) {
-                            self.copy_path_to_clipboard(&p, false, clipboard);
+                            self.copy_path_to_clipboard(&p, false, host);
                         } else {
                             self.set_notice("Save file first", true);
                         }
@@ -12321,7 +12606,7 @@ impl EditorApp {
                     }
                     "copy-relative-path" => {
                         if let Some(p) = self.doc.path().map(Path::to_path_buf) {
-                            self.copy_path_to_clipboard(&p, true, clipboard);
+                            self.copy_path_to_clipboard(&p, true, host);
                         } else {
                             self.set_notice("Save file first", true);
                         }
@@ -12345,35 +12630,30 @@ impl EditorApp {
                     "sidebar-reveal" => {
                         self.execute_sidebar_context_action(
                             SidebarContextAction::RevealInFileManager,
-                            clipboard,
                             host,
                         );
                     }
                     "sidebar-copy-path" => {
                         self.execute_sidebar_context_action(
                             SidebarContextAction::CopyPath,
-                            clipboard,
                             host,
                         );
                     }
                     "sidebar-copy-relative-path" => {
                         self.execute_sidebar_context_action(
                             SidebarContextAction::CopyRelativePath,
-                            clipboard,
                             host,
                         );
                     }
                     "sidebar-rename" => {
                         self.execute_sidebar_context_action(
                             SidebarContextAction::Rename,
-                            clipboard,
                             host,
                         );
                     }
                     "sidebar-delete" => {
                         self.execute_sidebar_context_action(
                             SidebarContextAction::Delete,
-                            clipboard,
                             host,
                         );
                     }
@@ -12393,30 +12673,27 @@ impl EditorApp {
                         }
                     }
                     "zoom-in" => {
-                        self.handle_command(AppCommand::ZoomIn, rasterizer, clipboard, host)
+                        self.handle_command(AppCommand::ZoomIn, rasterizer, host)
                     }
                     "zoom-out" => {
-                        self.handle_command(AppCommand::ZoomOut, rasterizer, clipboard, host)
+                        self.handle_command(AppCommand::ZoomOut, rasterizer, host)
                     }
                     "zoom-reset" => {
-                        self.handle_command(AppCommand::ZoomReset, rasterizer, clipboard, host)
+                        self.handle_command(AppCommand::ZoomReset, rasterizer, host)
                     }
                     "theme-system" => self.handle_command(
                         AppCommand::SetTheme(ThemePreference::System),
                         rasterizer,
-                        clipboard,
                         host,
                     ),
                     "theme-light" => self.handle_command(
                         AppCommand::SetTheme(ThemePreference::Light),
                         rasterizer,
-                        clipboard,
                         host,
                     ),
                     "theme-dark" => self.handle_command(
                         AppCommand::SetTheme(ThemePreference::Dark),
                         rasterizer,
-                        clipboard,
                         host,
                     ),
                     "duplicate-line" => self.duplicate_current_line(rasterizer, host),
@@ -12424,13 +12701,13 @@ impl EditorApp {
                     "toggle-comment" => self.toggle_line_comment(rasterizer, host),
                     "shortcuts" => {
                         activate = true;
-                        self.handle_command(AppCommand::ShowShortcuts, rasterizer, clipboard, host);
+                        self.handle_command(AppCommand::ShowShortcuts, rasterizer, host);
                     }
                     "toggle-vim" => {
-                        self.handle_command(AppCommand::ToggleVimMode, rasterizer, clipboard, host);
+                        self.handle_command(AppCommand::ToggleVimMode, rasterizer, host);
                     }
                     "toggle-view-mode" => {
-                        self.handle_command(AppCommand::ToggleViewMode, rasterizer, clipboard, host);
+                        self.handle_command(AppCommand::ToggleViewMode, rasterizer, host);
                     }
                     "vim-on" => {
                         self.vim.set_enabled(true);
@@ -12445,29 +12722,29 @@ impl EditorApp {
                         host.request_redraw();
                     }
                     "split" | "split-right" => {
-                        self.handle_command(AppCommand::SplitPane, rasterizer, clipboard, host)
+                        self.handle_command(AppCommand::SplitPane, rasterizer, host)
                     }
                     "split-down" => {
-                        self.handle_command(AppCommand::SplitPaneDown, rasterizer, clipboard, host)
+                        self.handle_command(AppCommand::SplitPaneDown, rasterizer, host)
                     }
                     "unsplit" | "close-pane" => {
-                        self.handle_command(AppCommand::CloseSplit, rasterizer, clipboard, host)
+                        self.handle_command(AppCommand::CloseSplit, rasterizer, host)
                     }
-                    "swap-panes" => self.handle_command(AppCommand::SwapPanes, rasterizer, clipboard, host),
-                    "focus-left" => self.handle_command(AppCommand::FocusLeftPane, rasterizer, clipboard, host),
-                    "focus-right" => self.handle_command(AppCommand::FocusRightPane, rasterizer, clipboard, host),
-                    "focus-up" => self.handle_command(AppCommand::FocusUpPane, rasterizer, clipboard, host),
-                    "focus-down" => self.handle_command(AppCommand::FocusDownPane, rasterizer, clipboard, host),
-                    "focus-next" => self.handle_command(AppCommand::FocusNextPane, rasterizer, clipboard, host),
-                    "find-next" => self.handle_command(AppCommand::FindNext, rasterizer, clipboard, host),
-                    "find-prev" => self.handle_command(AppCommand::FindPrev, rasterizer, clipboard, host),
-                    "move-line-up" => self.handle_command(AppCommand::MoveLineUp, rasterizer, clipboard, host),
-                    "move-line-down" => self.handle_command(AppCommand::MoveLineDown, rasterizer, clipboard, host),
-                    "open-dialog" => self.handle_command(AppCommand::OpenFile, rasterizer, clipboard, host),
-                    "open-folder" => self.handle_command(AppCommand::OpenFolder, rasterizer, clipboard, host),
-                    "save-as" => self.handle_command(AppCommand::SaveAs, rasterizer, clipboard, host),
+                    "swap-panes" => self.handle_command(AppCommand::SwapPanes, rasterizer, host),
+                    "focus-left" => self.handle_command(AppCommand::FocusLeftPane, rasterizer, host),
+                    "focus-right" => self.handle_command(AppCommand::FocusRightPane, rasterizer, host),
+                    "focus-up" => self.handle_command(AppCommand::FocusUpPane, rasterizer, host),
+                    "focus-down" => self.handle_command(AppCommand::FocusDownPane, rasterizer, host),
+                    "focus-next" => self.handle_command(AppCommand::FocusNextPane, rasterizer, host),
+                    "find-next" => self.handle_command(AppCommand::FindNext, rasterizer, host),
+                    "find-prev" => self.handle_command(AppCommand::FindPrev, rasterizer, host),
+                    "move-line-up" => self.handle_command(AppCommand::MoveLineUp, rasterizer, host),
+                    "move-line-down" => self.handle_command(AppCommand::MoveLineDown, rasterizer, host),
+                    "open-dialog" => self.handle_command(AppCommand::OpenFile, rasterizer, host),
+                    "open-folder" => self.handle_command(AppCommand::OpenFolder, rasterizer, host),
+                    "save-as" => self.handle_command(AppCommand::SaveAs, rasterizer, host),
                     "check-updates" => {
-                        self.handle_command(AppCommand::CheckForUpdates, rasterizer, clipboard, host)
+                        self.handle_command(AppCommand::CheckForUpdates, rasterizer, host)
                     }
                     "toggle-auto-updates" => {
                         self.auto_check_updates = !self.auto_check_updates;
@@ -12483,7 +12760,7 @@ impl EditorApp {
                         self.mark_dirty();
                         host.request_redraw();
                     }
-                    "quit" => self.handle_command(AppCommand::Quit, rasterizer, clipboard, host),
+                    "quit" => self.handle_command(AppCommand::Quit, rasterizer, host),
                     "focus" => activate = true,
                     other if other.starts_with("pin:") => {
                         let p = PathBuf::from(&other["pin:".len()..]);
@@ -12639,7 +12916,6 @@ impl EditorApp {
                         self.handle_command(
                             AppCommand::ToggleSyntaxStyle,
                             rasterizer,
-                            clipboard,
                             host,
                         );
                     }
@@ -12886,19 +13162,19 @@ impl EditorApp {
             }
             IpcCommand::Quit { force } => {
                 if *force || !self.any_buffer_dirty() {
-                    let _ = self.sync_backups_now(host);
+                    let _ = self.sync_backups_now();
                     self.save_session(host);
                     self.gc_undo_now();
                     (IpcReply::Quitting, false, true)
                 } else if matches!(
-                    self.sync_backups_now(host),
+                    self.sync_backups_now(),
                     Ok(BackupSyncOutcome::AllBackedUp)
                 ) {
                     self.save_session(host);
                     self.gc_undo_now();
                     (IpcReply::Quitting, false, true)
                 } else {
-                    self.handle_command(AppCommand::Quit, rasterizer, clipboard, host);
+                    self.handle_command(AppCommand::Quit, rasterizer, host);
                     (IpcReply::Prompting, true, false)
                 }
             }

@@ -55,6 +55,95 @@ reference, not a component library.
   breadcrumbs navigate back; right edge is drag-resizable (160–480 pt, persisted
   under `SidebarWidth`).
 
+## Portability boundary (strict)
+
+A new OS is supported by one adapter crate plus a few `cfg` arms in `editor-os` — never by
+changing portable code. This is a hard rule. If a feature seems to need OS-specific code in a
+portable crate, refine the interface instead.
+
+### Layers
+| Crate | Role | OS access |
+|---|---|---|
+| `editor-platform` | Contract: traits, plain data, `Conventions`, wire protocols, pure helpers, headless fakes | Never |
+| `editor-core`, `editor-render`, `editor-app` | The portable editor | Never |
+| `editor-os` | Shared OS code for every binary: files, IPC transport, app paths, HTTP, `git` process, updater, reveal/open-URL/launch. Implements `Services` once. | Yes |
+| `editor-macos` (future `editor-windows`, `editor-linux`) | Adapter: window, event loop, presentation, glyphs, clipboard, file dialogs, file watching, native menu. Gated to its OS. | Yes |
+| `editor-cli` | Binary built on `editor-os` | No `cfg` |
+
+Portable crates depend only on each other and `editor-platform` (`editor-os` as a dev-dependency).
+
+**OS access** = `std::fs`, `std::env::{var, vars, current_dir, consts}`, `std::net`,
+`std::os`, `std::process::Command`, `extern`, `unsafe`,
+`cfg(target_os | target_arch | unix | windows)`, and system paths or program names.
+**Allowed in portable crates:** `std` collections, `sync`, `thread`, `time`, `process::id`,
+and compile-time `env!`. Tests and examples follow the same rules, but may use `editor-os`
+and real files.
+
+### Where code goes
+Put code in the highest layer that can hold it:
+portable app → pure contract helper → `editor-os` → adapter.
+Code belongs in an adapter only if it must call the native UI toolkit.
+
+### Rules
+1. **Portable code reaches the OS only through the contract:** `FileSystem`,
+   `GlyphRasterizer`, `PlatformHost` (main thread), `Services` (any thread), `HostInfo`
+   and `IpcInbox`.
+2. **Adapters translate; the app decides.** Adapters convert native events, OS-defined input
+   meanings (e.g. macOS Ctrl-click = secondary click), keycodes, coordinates and units to
+   contract types. They respond to OS-initiated lifecycle (Dock reopen, system hide) and
+   manage native resource lifetimes (surfaces, native-event batching). Timing, filtering,
+   menus, shortcuts, preferences, user-facing text and app-initiated window/watch lifecycle
+   live in portable Rust. An `if` about editor behaviour in an adapter is a bug.
+3. **Every key goes through the portable keymap.** A native menu shows shortcuts and handles
+   clicks; a menu item triggered by a key press forwards that key to the keymap.
+4. **OS conventions are data.** `Conventions::for_os` is the only `match` on `Os`. Code reads
+   convention fields; it never branches on the OS and never uses `cfg`. Tests cover every
+   `Os`.
+5. **Methods name capabilities, not mechanisms:** `watch` not FSEvents, `http_get` not curl.
+   Policy that can be pure — git arguments and the repo trust check, ignore rules, temp
+   names, preferences — stays portable and is tested on `FileSystem`.
+6. **Adding a capability:**
+   (a) build it on the existing contract if at all possible;
+   (b) otherwise add the smallest method — to `Services` (written once in `editor-os`)
+       before `PlatformHost` (written for every OS);
+   (c) give it a degraded default so headless hosts and snapshots still work;
+   (d) fake and test it headlessly;
+   (e) implement it in every adapter in the same change.
+7. **Keep the contract small.** Delete methods with no production caller and merge
+   overlapping ones. A change that grows the contract must say why in its commit message.
+8. **One source of truth.** Commands, menu, shortcuts, temp-file names, ignore rules and
+   preference keys are defined once in portable Rust and passed to adapters as data.
+9. **Adapters pull; the app never calls native code directly.** Adapters read what they need
+   from the app (`needs_render`, `next_wakeup_ms`, `menu`, `window_background`,
+   `initial_placement`) and deliver everything else as `InputEvent`s.
+10. **The only native UI is the system file dialogs.** Everything inside the window is drawn
+    by `editor-render`.
+
+### Enforcement
+- `#![forbid(unsafe_code)]` in `editor-platform`, `editor-core`, `editor-render` and
+  `editor-app`.
+- CI runs `cargo test --workspace` on macOS, Linux and Windows. Adapters are gated to their
+  own OS.
+- The `boundary` test rejects OS access in portable sources and forbidden dependencies in
+  portable crates. It has no exceptions; never add one.
+
+### Porting checklist (all a new OS should need)
+- **Adapter:** translate events to `InputEvent`; present `SurfaceMut` damage; set one one-shot
+  timer to `next_wakeup_ms()`; provide `wake`; implement `GlyphRasterizer` and the 12
+  `PlatformHost` methods (`watch` is recursive and may over-report; use `skip` to prune);
+  report displays for `initial_placement`; optionally draw a native menu from `menu()`.
+- **`editor-os` `cfg` branches:** fast file clone, app directory, IPC transport, updater,
+  reveal / open-URL / launch commands, memory footprint.
+
+If a port needs more than this, the interface is missing something: refine it.
+
+Open decisions for the first Linux / Windows ports (the contract already allows each):
+- Vim Ctrl-keys vs Ctrl-as-primary shortcuts (e.g. the vim scope wins while vim mode is on).
+- Windows IPC transport: a named pipe in `editor-os`, or localhost TCP with a token in a
+  private file.
+- Linux recursive watching: inotify per directory, pruned with `skip`.
+- Self-update: `Services` reports it unsupported until packaging decides.
+
 ## Engineering
 
 - **Rust 2021, zero external crates (`std` only).** No third-party crates in
@@ -83,12 +172,11 @@ reference, not a component library.
     pathological files, and verify with benchmarks.
   - **Minimal disk and install footprint.** Keep binaries small and avoid
     scattering caches, metadata, or state files across the user's machine.
-- **Minimal platform adapter (`crates/editor-platform`).** Only irreducible OS
-  boundaries sit behind traits (`FileSystem`, 2-method `GlyphRasterizer`,
-  `Clipboard`, `PlatformHost`, and BGRA8 framebuffer + dirty-rect presentation).
-  Platform glue lives exclusively in `crates/editor-macos/` (currently ~500 lines
-  of ObjC/C compiled by system `clang` via `build.rs`, using `IOSurface` for
-  zero-copy dirty-rect compositing and CoreText strictly on glyph-atlas misses).
+- **Strict portability boundary.** All OS access goes through the contract in
+  `crates/editor-platform`; see **Portability boundary (strict)** below. The macOS
+  adapter (`crates/editor-macos/`, ObjC/C compiled by system `clang` via `build.rs`)
+  uses `IOSurface` for zero-copy dirty-rect compositing and CoreText strictly on
+  glyph-atlas misses.
 - **Focused Unicode**: strict UTF-8, English, programming languages, and an Emoji
   grapheme cluster subset (combining marks, VS15/VS16, skin tones, flag pairs,
   ZWJ chains, keycaps). `ImeComposition` and `A11yNode` seams keep future IME and
@@ -117,7 +205,8 @@ reference, not a component library.
   - Bump **MINOR** (`X.Y+1.0`) for new user-facing features.
   - Bump **MAJOR** (`X+1.0.0`) for breaking CLI/IPC schema changes or major
     milestones.
-  - Do not bump on doc-only or CI-only commits.
+  - Do not bump on doc-only, CI-only, or purely internal refactor commits with no
+    user-facing change.
 - **Update `CHANGELOG.md`** with concise entries under the matching version
   whenever bumping `Cargo.toml`, and rebuild `Editor.app` (`./target/release/bundle-app`)
   when packaging locally.

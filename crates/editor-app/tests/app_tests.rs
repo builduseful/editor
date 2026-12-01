@@ -3,8 +3,8 @@ use std::sync::Arc;
 
 use editor_app::EditorApp;
 use editor_platform::{
-    AppCommand, BuiltinBitmapRasterizer, Clipboard, ConfirmChoice, HeadlessHost, InputEvent, Key,
-    MemoryClipboard, MemoryFileSystem, Modifiers, MouseButton, ThemePreference,
+    AppCommand, BuiltinBitmapRasterizer, FakeServices, HeadlessHost, InputEvent, Key,
+    MemoryFileSystem, Modifiers, MouseButton, PlatformHost, ThemePreference,
 };
 
 #[test]
@@ -20,7 +20,6 @@ fn full_headless_editing_find_replace_save_and_render_workflow() {
 
     let mut app = EditorApp::new(fs.clone(), 1200, 800, 2.0);
     let mut raster = BuiltinBitmapRasterizer;
-    let mut clip = MemoryClipboard::new();
     let mut host = HeadlessHost::new();
 
     app.open_file(&PathBuf::from("/work/src/main.rs"), &mut host)
@@ -37,7 +36,6 @@ fn full_headless_editing_find_replace_save_and_render_workflow() {
             text: Some("// top 🚀\n".into()),
         },
         &mut raster,
-        &mut clip,
         &mut host,
     );
     assert!(app.doc.is_dirty());
@@ -46,7 +44,6 @@ fn full_headless_editing_find_replace_save_and_render_workflow() {
     app.handle_event(
         InputEvent::Command(AppCommand::Undo),
         &mut raster,
-        &mut clip,
         &mut host,
     );
     assert_eq!(app.doc.line_content(0).unwrap(), "fn main() {");
@@ -54,7 +51,6 @@ fn full_headless_editing_find_replace_save_and_render_workflow() {
     app.handle_event(
         InputEvent::Command(AppCommand::Redo),
         &mut raster,
-        &mut clip,
         &mut host,
     );
     assert_eq!(app.doc.line_content(0).unwrap(), "// top 🚀");
@@ -63,7 +59,6 @@ fn full_headless_editing_find_replace_save_and_render_workflow() {
     app.handle_event(
         InputEvent::Command(AppCommand::Replace),
         &mut raster,
-        &mut clip,
         &mut host,
     );
     assert!(app.find_bar.visible);
@@ -74,7 +69,6 @@ fn full_headless_editing_find_replace_save_and_render_workflow() {
             text: Some("hello".into()),
         },
         &mut raster,
-        &mut clip,
         &mut host,
     );
     assert_eq!(app.search_matches.len(), 1);
@@ -91,7 +85,6 @@ fn full_headless_editing_find_replace_save_and_render_workflow() {
             mods: Modifiers::NONE,
         },
         &mut raster,
-        &mut clip,
         &mut host,
     );
     assert!(app.doc.to_string_lossy().contains("greetings 🚀"));
@@ -100,7 +93,6 @@ fn full_headless_editing_find_replace_save_and_render_workflow() {
     app.handle_event(
         InputEvent::Command(AppCommand::Save),
         &mut raster,
-        &mut clip,
         &mut host,
     );
     assert!(!app.doc.is_dirty());
@@ -125,7 +117,6 @@ fn full_headless_editing_find_replace_save_and_render_workflow() {
             text: None,
         },
         &mut raster,
-        &mut clip,
         &mut host,
     );
     assert!(!app.find_bar.visible);
@@ -139,14 +130,12 @@ fn full_headless_editing_find_replace_save_and_render_workflow() {
             text: Some("x".into()),
         },
         &mut raster,
-        &mut clip,
         &mut host,
     );
     assert!(app.doc.is_dirty());
     app.handle_event(
         InputEvent::OpenPath(PathBuf::from("/work/src/other.rs")),
         &mut raster,
-        &mut clip,
         &mut host,
     );
     assert_eq!(app.doc.file_name(), "other.rs");
@@ -154,18 +143,26 @@ fn full_headless_editing_find_replace_save_and_render_workflow() {
     app.handle_event(
         InputEvent::Command(AppCommand::ToggleLastBuffer),
         &mut raster,
-        &mut clip,
         &mut host,
     );
     assert_eq!(app.doc.file_name(), "main.rs");
     assert!(app.doc.is_dirty());
-    host.next_confirm = Some(ConfirmChoice::Cancel);
     app.handle_event(
         InputEvent::Command(AppCommand::CloseTab),
         &mut raster,
-        &mut clip,
         &mut host,
     );
+    assert!(app.confirm_modal.visible, "closing a dirty tab must ask first");
+    app.handle_event(
+        InputEvent::KeyDown {
+            key: Key::Escape,
+            mods: Modifiers::NONE,
+            text: None,
+        },
+        &mut raster,
+        &mut host,
+    );
+    assert!(!app.confirm_modal.visible);
     assert_eq!(app.doc.file_name(), "main.rs", "Cancel must keep dirty tab open!");
 
     // Accessibility snapshot exposes all key regions.
@@ -180,19 +177,14 @@ fn pro_line_ops_menu_routing_confirm_modal_and_caret_blink_partial_redraw() {
     fs.add_file("/work/next.rs", b"// next\n".to_vec());
 
     let mut app = EditorApp::new(fs.clone(), 1000, 600, 1.0);
-    app.use_in_app_modal = true;
     let mut raster = BuiltinBitmapRasterizer;
-    let mut clip = MemoryClipboard::new();
     let mut host = HeadlessHost::new();
 
     app.open_file(&PathBuf::from("/work/code.rs"), &mut host).unwrap();
     app.render(&mut raster);
 
     let primary = Modifiers {
-        #[cfg(target_os = "macos")]
-        meta: true,
-        #[cfg(not(target_os = "macos"))]
-        ctrl: true,
+        meta: true, // ⌘ under the default (Mac) conventions
         ..Modifiers::NONE
     };
     let primary_shift = Modifiers {
@@ -208,7 +200,6 @@ fn pro_line_ops_menu_routing_confirm_modal_and_caret_blink_partial_redraw() {
             text: None,
         },
         &mut raster,
-        &mut clip,
         &mut host,
     );
     assert_eq!(app.doc.line_content(0).unwrap(), "// let a = 1;");
@@ -220,7 +211,6 @@ fn pro_line_ops_menu_routing_confirm_modal_and_caret_blink_partial_redraw() {
             text: None,
         },
         &mut raster,
-        &mut clip,
         &mut host,
     );
     assert_eq!(app.doc.line_content(0).unwrap(), "let a = 1;");
@@ -233,7 +223,6 @@ fn pro_line_ops_menu_routing_confirm_modal_and_caret_blink_partial_redraw() {
             text: None,
         },
         &mut raster,
-        &mut clip,
         &mut host,
     );
     assert_eq!(app.doc.line_content(0).unwrap(), "let a = 1;");
@@ -247,7 +236,6 @@ fn pro_line_ops_menu_routing_confirm_modal_and_caret_blink_partial_redraw() {
             text: None,
         },
         &mut raster,
-        &mut clip,
         &mut host,
     );
     assert_eq!(app.doc.line_content(1).unwrap(), "let b = 2;");
@@ -262,24 +250,21 @@ fn pro_line_ops_menu_routing_confirm_modal_and_caret_blink_partial_redraw() {
             text: None,
         },
         &mut raster,
-        &mut clip,
         &mut host,
     );
     assert_eq!(app.doc.line_content(0).unwrap(), "let b = 2;");
     assert_eq!(app.doc.line_content(1).unwrap(), "let a = 1;");
 
     // 5. Menu Paste routes to Find input when Find bar is focused!
-    clip.set_text("needle_from_menu");
+    host.clipboard_set("needle_from_menu");
     app.handle_event(
         InputEvent::Command(AppCommand::Find),
         &mut raster,
-        &mut clip,
         &mut host,
     );
     app.handle_event(
         InputEvent::Command(AppCommand::Paste),
         &mut raster,
-        &mut clip,
         &mut host,
     );
     assert_eq!(app.find_bar.find_input.text, "needle_from_menu");
@@ -290,13 +275,13 @@ fn pro_line_ops_menu_routing_confirm_modal_and_caret_blink_partial_redraw() {
             text: None,
         },
         &mut raster,
-        &mut clip,
         &mut host,
     );
 
     // 6. Caret blink triggers partial dirty-rect (NOT full redraw!).
     app.render(&mut raster);
-    app.handle_event(InputEvent::Tick { now_ms: 600 }, &mut raster, &mut clip, &mut host);
+    host.now_ms = 600;
+    app.handle_event(InputEvent::Wake, &mut raster, &mut host);
     assert!(!app.framebuffer.dirty.is_full(), "caret blink should use partial dirty rect!");
     assert!(app.render(&mut raster));
 
@@ -307,14 +292,12 @@ fn pro_line_ops_menu_routing_confirm_modal_and_caret_blink_partial_redraw() {
     app.handle_event(
         InputEvent::Command(AppCommand::ToggleLastBuffer),
         &mut raster,
-        &mut clip,
         &mut host,
     );
     assert_eq!(app.doc.file_name(), "code.rs");
     app.handle_event(
         InputEvent::Command(AppCommand::CloseTab),
         &mut raster,
-        &mut clip,
         &mut host,
     );
     assert!(app.confirm_modal.visible);
@@ -326,7 +309,6 @@ fn pro_line_ops_menu_routing_confirm_modal_and_caret_blink_partial_redraw() {
             text: Some("d".into()),
         },
         &mut raster,
-        &mut clip,
         &mut host,
     );
     assert!(!app.confirm_modal.visible);
@@ -345,7 +327,6 @@ fn quick_open_and_project_wide_swar_search() {
 
     let mut app = EditorApp::new(fs.clone(), 1200, 800, 2.0);
     let mut raster = BuiltinBitmapRasterizer;
-    let mut clip = MemoryClipboard::new();
     let mut host = HeadlessHost::new();
 
     app.set_sidebar_root(&PathBuf::from("/repo"));
@@ -355,7 +336,6 @@ fn quick_open_and_project_wide_swar_search() {
     app.handle_event(
         InputEvent::Command(AppCommand::QuickOpen),
         &mut raster,
-        &mut clip,
         &mut host,
     );
     assert!(app.palette.is_open());
@@ -370,7 +350,6 @@ fn quick_open_and_project_wide_swar_search() {
             text: Some("swar".into()),
         },
         &mut raster,
-        &mut clip,
         &mut host,
     );
     assert_eq!(app.palette.items.len(), 1);
@@ -383,7 +362,6 @@ fn quick_open_and_project_wide_swar_search() {
             text: None,
         },
         &mut raster,
-        &mut clip,
         &mut host,
     );
     assert!(!app.palette.is_open());
@@ -394,7 +372,6 @@ fn quick_open_and_project_wide_swar_search() {
     app.handle_event(
         InputEvent::Command(AppCommand::ProjectSearch),
         &mut raster,
-        &mut clip,
         &mut host,
     );
     app.handle_event(
@@ -404,7 +381,6 @@ fn quick_open_and_project_wide_swar_search() {
             text: Some("fast_needle".into()),
         },
         &mut raster,
-        &mut clip,
         &mut host,
     );
     assert_eq!(app.palette.items.len(), 1);
@@ -417,7 +393,6 @@ fn quick_open_and_project_wide_swar_search() {
             text: None,
         },
         &mut raster,
-        &mut clip,
         &mut host,
     );
     assert_eq!(app.doc.file_name(), "swar_engine.rs");
@@ -434,14 +409,12 @@ fn ipc_full_ui_inspection_and_control() {
 
     let mut app = EditorApp::new(fs.clone(), 1200, 800, 2.0);
     let mut raster = BuiltinBitmapRasterizer;
-    let mut clip = MemoryClipboard::new();
     let mut host = HeadlessHost::new();
 
     app.set_sidebar_root(&PathBuf::from("/repo"));
     let (reply, activate, quit) = app.execute_ipc(
         &IpcCommand::Open(PathBuf::from("/repo/demo.rs")),
         &mut raster,
-        &mut clip,
         &mut host,
     );
     assert!(activate && !quit);
@@ -456,7 +429,6 @@ fn ipc_full_ui_inspection_and_control() {
             col_bytes: 3,
         },
         &mut raster,
-        &mut clip,
         &mut host,
     );
     let (reply, _, _) = app.execute_ipc(
@@ -464,7 +436,6 @@ fn ipc_full_ui_inspection_and_control() {
             text: "pub_".into(),
         },
         &mut raster,
-        &mut clip,
         &mut host,
     );
     let IpcReply::Json(s) = reply else { panic!("expected json") };
@@ -481,19 +452,17 @@ fn ipc_full_ui_inspection_and_control() {
             end_col: 13,
         },
         &mut raster,
-        &mut clip,
         &mut host,
     );
     let IpcReply::Json(s) = reply else { panic!("expected json") };
     assert!(s.contains("\"text\":\"pub_second\""));
 
     // Undo restores clean line; toggle wrap & dark theme via `Action`!
-    app.execute_ipc(&IpcCommand::Action("undo".into()), &mut raster, &mut clip, &mut host);
+    app.execute_ipc(&IpcCommand::Action("undo".into()), &mut raster, &mut host);
     assert_eq!(app.doc.line_content(1).unwrap(), "fn second() {}");
     let (reply, _, _) = app.execute_ipc(
         &IpcCommand::Action("theme-dark".into()),
         &mut raster,
-        &mut clip,
         &mut host,
     );
     let IpcReply::Json(s) = reply else { panic!("expected json") };
@@ -509,7 +478,6 @@ fn ipc_full_ui_inspection_and_control() {
             close: false,
         },
         &mut raster,
-        &mut clip,
         &mut host,
     );
     assert_eq!(app.doc.line_content(0).unwrap(), "pub fn first() {}");
@@ -517,7 +485,6 @@ fn ipc_full_ui_inspection_and_control() {
     let (reply, _, _) = app.execute_ipc(
         &IpcCommand::Save { as_path: None },
         &mut raster,
-        &mut clip,
         &mut host,
     );
     let IpcReply::Json(s) = reply else { panic!("expected json") };
@@ -534,7 +501,6 @@ fn split_panes_independent_editing_and_ipc() {
 
     let mut app = EditorApp::new(fs.clone(), 1200, 800, 2.0);
     let mut raster = BuiltinBitmapRasterizer;
-    let mut clip = MemoryClipboard::new();
     let mut host = HeadlessHost::new();
 
     app.open_path_or_dir(&PathBuf::from("/repo/left.rs"), &mut host)
@@ -547,7 +513,6 @@ fn split_panes_independent_editing_and_ipc() {
             path: Some(PathBuf::from("/repo/right.rs")),
         },
         &mut raster,
-        &mut clip,
         &mut host,
     );
     let IpcReply::Json(s) = reply else { panic!("expected json") };
@@ -563,7 +528,6 @@ fn split_panes_independent_editing_and_ipc() {
             text: "// right\n".into(),
         },
         &mut raster,
-        &mut clip,
         &mut host,
     );
     assert_eq!(app.doc.line_content(0).unwrap(), "// right");
@@ -572,7 +536,6 @@ fn split_panes_independent_editing_and_ipc() {
     let (reply, _, _) = app.execute_ipc(
         &IpcCommand::FocusPane(0),
         &mut raster,
-        &mut clip,
         &mut host,
     );
     let IpcReply::Json(s) = reply else { panic!("expected json") };
@@ -583,7 +546,7 @@ fn split_panes_independent_editing_and_ipc() {
     assert!(app.render(&mut raster));
 
     // Close split pane.
-    let (reply, _, _) = app.execute_ipc(&IpcCommand::Unsplit, &mut raster, &mut clip, &mut host);
+    let (reply, _, _) = app.execute_ipc(&IpcCommand::Unsplit, &mut raster, &mut host);
     let IpcReply::Json(s) = reply else { panic!("expected json") };
     assert!(!app.is_split());
     assert!(s.contains("\"split\":false"));
@@ -606,7 +569,6 @@ fn split_pane_double_buffer_damage_tracking_is_bit_exact() {
     let (w, h, scale) = (800u32, 500u32, 2.0f32);
     let mut app = EditorApp::new(fs.clone(), w, h, scale);
     let mut raster = BuiltinBitmapRasterizer;
-    let mut clip = MemoryClipboard::new();
     let mut host = HeadlessHost::new();
 
     app.open_path_or_dir(&PathBuf::from("/repo/left.rs"), &mut host)
@@ -668,7 +630,6 @@ fn split_pane_double_buffer_damage_tracking_is_bit_exact() {
             mods: Default::default(),
         },
         &mut raster,
-        &mut clip,
         &mut host,
     );
     present_and_verify(&mut app, &mut raster);
@@ -686,18 +647,13 @@ fn split_pane_double_buffer_damage_tracking_is_bit_exact() {
             mods: Default::default(),
         },
         &mut raster,
-        &mut clip,
         &mut host,
     );
     present_and_verify(&mut app, &mut raster);
 
     // Frame 3: caret blink partial dirty rect in active right pane.
-    app.handle_event(
-        InputEvent::Tick { now_ms: 1000 },
-        &mut raster,
-        &mut clip,
-        &mut host,
-    );
+    host.now_ms = 1000;
+    app.handle_event(InputEvent::Wake, &mut raster, &mut host);
     present_and_verify(&mut app, &mut raster);
 
     // Frame 4: click to focus left pane + scroll again.
@@ -714,21 +670,13 @@ fn keymap_rebind_and_shortcuts_overlay_search_expand_and_run() {
     fs.add_file("/repo/a.rs", b"fn main() {}\n".to_vec());
     let mut app = EditorApp::new(fs, 1120, 740, 2.0);
     let mut raster = BuiltinBitmapRasterizer;
-    let mut clip = MemoryClipboard::new();
     let mut host = HeadlessHost::new();
 
     // Custom keybinding foundation: parse + rebind an action and verify lookup updates live!
     let chord = KeyChord::parse("cmd+shift+k").expect("parse chord");
     assert!(app.keymap.rebind("quick-open", chord));
     let mut m = Modifiers::NONE;
-    #[cfg(target_os = "macos")]
-    {
-        m.meta = true;
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        m.ctrl = true;
-    }
+    m.meta = true; // ⌘ under the default (Mac) conventions
     m.shift = true;
     assert_eq!(app.keymap.lookup_command(Key::Char('k'), m), Some(AppCommand::QuickOpen));
 
@@ -740,7 +688,6 @@ fn keymap_rebind_and_shortcuts_overlay_search_expand_and_run() {
             text: Some("?".into()),
         },
         &mut raster,
-        &mut clip,
         &mut host,
     );
     assert!(app.shortcuts.visible);
@@ -754,7 +701,6 @@ fn keymap_rebind_and_shortcuts_overlay_search_expand_and_run() {
             text: None,
         },
         &mut raster,
-        &mut clip,
         &mut host,
     );
     assert!(app.shortcuts.expanded);
@@ -769,7 +715,6 @@ fn keymap_rebind_and_shortcuts_overlay_search_expand_and_run() {
                 text: Some(ch.to_string()),
             },
             &mut raster,
-            &mut clip,
             &mut host,
         );
     }
@@ -780,7 +725,6 @@ fn keymap_rebind_and_shortcuts_overlay_search_expand_and_run() {
             text: None,
         },
         &mut raster,
-        &mut clip,
         &mut host,
     );
     assert!(!app.shortcuts.visible);
@@ -799,7 +743,6 @@ fn vim_mode_motions_operators_text_objects_visual_and_splits() {
     );
     let mut app = EditorApp::new(fs, 1000, 600, 2.0);
     let mut raster = BuiltinBitmapRasterizer;
-    let mut clip = MemoryClipboard::new();
     let mut host = HeadlessHost::new();
 
     app.open_path_or_dir(&PathBuf::from("/repo/vim.rs"), &mut host)
@@ -809,7 +752,6 @@ fn vim_mode_motions_operators_text_objects_visual_and_splits() {
     let send_ch = |app: &mut EditorApp,
                    ch: char,
                    raster: &mut BuiltinBitmapRasterizer,
-                   clip: &mut MemoryClipboard,
                    host: &mut HeadlessHost| {
         app.handle_event(
             InputEvent::KeyDown {
@@ -818,23 +760,22 @@ fn vim_mode_motions_operators_text_objects_visual_and_splits() {
                 text: Some(ch.to_string()),
             },
             raster,
-            clip,
             host,
         );
     };
 
     // `j` moves to line 2 (`    let name = "hello";`), `f"` jumps to opening quote, `ci"` changes inside quotes!
-    send_ch(&mut app, 'j', &mut raster, &mut clip, &mut host);
+    send_ch(&mut app, 'j', &mut raster, &mut host);
     assert_eq!(app.doc.byte_to_line_col(app.caret).0, 1);
 
-    send_ch(&mut app, 'f', &mut raster, &mut clip, &mut host);
-    send_ch(&mut app, '"', &mut raster, &mut clip, &mut host);
-    send_ch(&mut app, 'c', &mut raster, &mut clip, &mut host);
-    send_ch(&mut app, 'i', &mut raster, &mut clip, &mut host);
-    send_ch(&mut app, '"', &mut raster, &mut clip, &mut host);
+    send_ch(&mut app, 'f', &mut raster, &mut host);
+    send_ch(&mut app, '"', &mut raster, &mut host);
+    send_ch(&mut app, 'c', &mut raster, &mut host);
+    send_ch(&mut app, 'i', &mut raster, &mut host);
+    send_ch(&mut app, '"', &mut raster, &mut host);
     assert_eq!(app.vim.mode, VimMode::Insert);
     for ch in "world".chars() {
-        send_ch(&mut app, ch, &mut raster, &mut clip, &mut host);
+        send_ch(&mut app, ch, &mut raster, &mut host);
     }
     app.handle_event(
         InputEvent::KeyDown {
@@ -843,27 +784,26 @@ fn vim_mode_motions_operators_text_objects_visual_and_splits() {
             text: None,
         },
         &mut raster,
-        &mut clip,
         &mut host,
     );
     assert_eq!(app.vim.mode, VimMode::Normal);
     assert_eq!(app.doc.line_content(1).unwrap(), "    let name = \"world\";");
 
     // `j` -> `dd` deletes line 3, `p` pastes it back below!
-    send_ch(&mut app, 'j', &mut raster, &mut clip, &mut host);
-    send_ch(&mut app, 'd', &mut raster, &mut clip, &mut host);
-    send_ch(&mut app, 'd', &mut raster, &mut clip, &mut host);
+    send_ch(&mut app, 'j', &mut raster, &mut host);
+    send_ch(&mut app, 'd', &mut raster, &mut host);
+    send_ch(&mut app, 'd', &mut raster, &mut host);
     assert_eq!(app.doc.line_content(2).unwrap(), "}");
 
     // `u` undoes `dd`!
-    send_ch(&mut app, 'u', &mut raster, &mut clip, &mut host);
+    send_ch(&mut app, 'u', &mut raster, &mut host);
     assert_eq!(app.doc.line_content(2).unwrap(), "    let x = 1;");
 
     // `gg` jumps to top, `G` jumps to bottom.
-    send_ch(&mut app, 'g', &mut raster, &mut clip, &mut host);
-    send_ch(&mut app, 'g', &mut raster, &mut clip, &mut host);
+    send_ch(&mut app, 'g', &mut raster, &mut host);
+    send_ch(&mut app, 'g', &mut raster, &mut host);
     assert_eq!(app.doc.byte_to_line_col(app.caret).0, 0);
-    send_ch(&mut app, 'G', &mut raster, &mut clip, &mut host);
+    send_ch(&mut app, 'G', &mut raster, &mut host);
     assert!(app.doc.byte_to_line_col(app.caret).0 >= 3);
 
     // `Ctrl+W v` splits pane right!
@@ -876,10 +816,9 @@ fn vim_mode_motions_operators_text_objects_visual_and_splits() {
             text: None,
         },
         &mut raster,
-        &mut clip,
         &mut host,
     );
-    send_ch(&mut app, 'v', &mut raster, &mut clip, &mut host);
+    send_ch(&mut app, 'v', &mut raster, &mut host);
     assert!(app.is_split());
 }
 
@@ -946,7 +885,6 @@ fn per_file_type_word_wrap_applies_and_persists_per_extension() {
 
     let mut app = EditorApp::new(fs.clone(), 1000, 600, 2.0);
     let mut raster = BuiltinBitmapRasterizer;
-    let mut clip = MemoryClipboard::new();
     let mut host = HeadlessHost::new();
 
     // Markdown wraps by default, Rust does not!
@@ -962,7 +900,6 @@ fn per_file_type_word_wrap_applies_and_persists_per_extension() {
     let (reply, _, _) = app.execute_ipc(
         &IpcCommand::Action("toggle-wrap".into()),
         &mut raster,
-        &mut clip,
         &mut host,
     );
     let IpcReply::Json(s) = reply else { panic!("expected json") };
@@ -973,7 +910,6 @@ fn per_file_type_word_wrap_applies_and_persists_per_extension() {
     let (reply, _, _) = app.execute_ipc(
         &IpcCommand::Action("wrap-ext:rs=off".into()),
         &mut raster,
-        &mut clip,
         &mut host,
     );
     let IpcReply::Json(s) = reply else { panic!("expected json") };
@@ -995,7 +931,6 @@ fn grid_2x2_drag_and_drop_files_and_pane_headers_with_bit_exact_swapchain() {
     let (w, h, scale) = (1000u32, 640u32, 2.0f32);
     let mut app = EditorApp::new(fs.clone(), w, h, scale);
     let mut raster = BuiltinBitmapRasterizer;
-    let mut clip = MemoryClipboard::new();
     let mut host = HeadlessHost::new();
 
     app.set_sidebar_root(std::path::Path::new("/repo"));
@@ -1059,7 +994,6 @@ fn grid_2x2_drag_and_drop_files_and_pane_headers_with_bit_exact_swapchain() {
             path: Some(PathBuf::from("/repo/tr.rs")),
         },
         &mut raster,
-        &mut clip,
         &mut host,
     );
     assert!(app.is_dragging());
@@ -1075,7 +1009,6 @@ fn grid_2x2_drag_and_drop_files_and_pane_headers_with_bit_exact_swapchain() {
             path: None,
         },
         &mut raster,
-        &mut clip,
         &mut host,
     );
     verify_frame(&mut app, &mut raster);
@@ -1089,7 +1022,6 @@ fn grid_2x2_drag_and_drop_files_and_pane_headers_with_bit_exact_swapchain() {
             path: Some(PathBuf::from("/repo/tr.rs")),
         },
         &mut raster,
-        &mut clip,
         &mut host,
     );
     assert!(!app.is_dragging());
@@ -1116,7 +1048,6 @@ fn grid_2x2_drag_and_drop_files_and_pane_headers_with_bit_exact_swapchain() {
             path: Some(PathBuf::from("/repo/bl.rs")),
         },
         &mut raster,
-        &mut clip,
         &mut host,
     );
     assert_eq!(app.drag_plan().unwrap().zone, DropZone::Bottom);
@@ -1129,7 +1060,6 @@ fn grid_2x2_drag_and_drop_files_and_pane_headers_with_bit_exact_swapchain() {
             path: Some(PathBuf::from("/repo/bl.rs")),
         },
         &mut raster,
-        &mut clip,
         &mut host,
     );
     assert_eq!(app.pane_count(), 3);
@@ -1155,7 +1085,6 @@ fn grid_2x2_drag_and_drop_files_and_pane_headers_with_bit_exact_swapchain() {
             path: Some(PathBuf::from("/repo/br.rs")),
         },
         &mut raster,
-        &mut clip,
         &mut host,
     );
     assert_eq!(app.drag_plan().unwrap().zone, DropZone::Bottom);
@@ -1168,7 +1097,6 @@ fn grid_2x2_drag_and_drop_files_and_pane_headers_with_bit_exact_swapchain() {
             path: Some(PathBuf::from("/repo/br.rs")),
         },
         &mut raster,
-        &mut clip,
         &mut host,
     );
     assert_eq!(app.pane_count(), 4);
@@ -1191,7 +1119,6 @@ fn grid_2x2_drag_and_drop_files_and_pane_headers_with_bit_exact_swapchain() {
             path: Some(PathBuf::from("/repo/br.rs")),
         },
         &mut raster,
-        &mut clip,
         &mut host,
     );
     assert_eq!(
@@ -1207,7 +1134,6 @@ fn grid_2x2_drag_and_drop_files_and_pane_headers_with_bit_exact_swapchain() {
             path: None,
         },
         &mut raster,
-        &mut clip,
         &mut host,
     );
     verify_frame(&mut app, &mut raster);
@@ -1239,7 +1165,6 @@ fn grid_2x2_drag_and_drop_files_and_pane_headers_with_bit_exact_swapchain() {
             mods: Modifiers::NONE,
         },
         &mut raster,
-        &mut clip,
         &mut host,
     );
     app.handle_event(
@@ -1249,7 +1174,6 @@ fn grid_2x2_drag_and_drop_files_and_pane_headers_with_bit_exact_swapchain() {
             mods: Modifiers::NONE,
         },
         &mut raster,
-        &mut clip,
         &mut host,
     );
     assert!(app.is_dragging());
@@ -1262,7 +1186,6 @@ fn grid_2x2_drag_and_drop_files_and_pane_headers_with_bit_exact_swapchain() {
             mods: Modifiers::NONE,
         },
         &mut raster,
-        &mut clip,
         &mut host,
     );
     assert_eq!(app.active_pane_index(), 3);
@@ -1287,7 +1210,6 @@ fn pinned_working_set_fullscreen_flicking_zoom_overlay_and_tab_drag_to_split() {
     let (w, h, scale) = (1120u32, 740u32, 2.0f32);
     let mut app = EditorApp::new(fs.clone(), w, h, scale);
     let mut raster = BuiltinBitmapRasterizer;
-    let mut clip = MemoryClipboard::new();
     let mut host = HeadlessHost::new();
 
     app.set_sidebar_root(std::path::Path::new("/repo"));
@@ -1313,7 +1235,6 @@ fn pinned_working_set_fullscreen_flicking_zoom_overlay_and_tab_drag_to_split() {
             text: Some("// edited\n".into()),
         },
         &mut raster,
-        &mut clip,
         &mut host,
     );
     assert_eq!(app.working_set.preview, None);
@@ -1321,7 +1242,6 @@ fn pinned_working_set_fullscreen_flicking_zoom_overlay_and_tab_drag_to_split() {
     app.handle_event(
         InputEvent::Command(AppCommand::Save),
         &mut raster,
-        &mut clip,
         &mut host,
     );
     assert!(!app.doc.is_dirty());
@@ -1352,21 +1272,18 @@ fn pinned_working_set_fullscreen_flicking_zoom_overlay_and_tab_drag_to_split() {
             text: Some("/*pin3*/".into()),
         },
         &mut raster,
-        &mut clip,
         &mut host,
     );
     let saved_caret = app.caret;
     app.handle_event(
         InputEvent::Command(AppCommand::JumpPin(1)),
         &mut raster,
-        &mut clip,
         &mut host,
     );
     assert_eq!(app.doc.file_name(), "b.rs");
     app.handle_event(
         InputEvent::Command(AppCommand::JumpPin(3)),
         &mut raster,
-        &mut clip,
         &mut host,
     );
     assert_eq!(app.doc.file_name(), "c.rs");
@@ -1377,14 +1294,12 @@ fn pinned_working_set_fullscreen_flicking_zoom_overlay_and_tab_drag_to_split() {
     app.handle_event(
         InputEvent::Command(AppCommand::ToggleLastBuffer),
         &mut raster,
-        &mut clip,
         &mut host,
     );
     assert_eq!(app.doc.file_name(), "b.rs");
     app.handle_event(
         InputEvent::Command(AppCommand::ToggleLastBuffer),
         &mut raster,
-        &mut clip,
         &mut host,
     );
     assert_eq!(app.doc.file_name(), "c.rs");
@@ -1393,13 +1308,11 @@ fn pinned_working_set_fullscreen_flicking_zoom_overlay_and_tab_drag_to_split() {
     app.handle_event(
         InputEvent::Command(AppCommand::JumpPin(1)),
         &mut raster,
-        &mut clip,
         &mut host,
     );
     app.handle_event(
         InputEvent::Command(AppCommand::ShowPins),
         &mut raster,
-        &mut clip,
         &mut host,
     );
     assert!(app.pins_overlay.visible);
@@ -1414,7 +1327,6 @@ fn pinned_working_set_fullscreen_flicking_zoom_overlay_and_tab_drag_to_split() {
             text: None,
         },
         &mut raster,
-        &mut clip,
         &mut host,
     );
     assert_eq!(
@@ -1430,7 +1342,6 @@ fn pinned_working_set_fullscreen_flicking_zoom_overlay_and_tab_drag_to_split() {
             text: Some("1".into()),
         },
         &mut raster,
-        &mut clip,
         &mut host,
     );
     assert!(!app.pins_overlay.visible);
@@ -1445,7 +1356,6 @@ fn pinned_working_set_fullscreen_flicking_zoom_overlay_and_tab_drag_to_split() {
     app.handle_event(
         InputEvent::Command(AppCommand::JumpPin(1)),
         &mut raster,
-        &mut clip,
         &mut host,
     );
     assert_eq!(app.active_pane_index(), 0);
@@ -1455,7 +1365,6 @@ fn pinned_working_set_fullscreen_flicking_zoom_overlay_and_tab_drag_to_split() {
     app.handle_event(
         InputEvent::Command(AppCommand::ToggleZoomPane),
         &mut raster,
-        &mut clip,
         &mut host,
     );
     assert!(app.zoomed);
@@ -1466,7 +1375,6 @@ fn pinned_working_set_fullscreen_flicking_zoom_overlay_and_tab_drag_to_split() {
     app.handle_event(
         InputEvent::Command(AppCommand::JumpPin(2)),
         &mut raster,
-        &mut clip,
         &mut host,
     );
     assert!(app.zoomed);
@@ -1476,7 +1384,6 @@ fn pinned_working_set_fullscreen_flicking_zoom_overlay_and_tab_drag_to_split() {
     app.handle_event(
         InputEvent::Command(AppCommand::ToggleZoomPane),
         &mut raster,
-        &mut clip,
         &mut host,
     );
     assert!(!app.zoomed);
@@ -1540,7 +1447,6 @@ fn pinned_working_set_fullscreen_flicking_zoom_overlay_and_tab_drag_to_split() {
             mods: Modifiers::NONE,
         },
         &mut raster,
-        &mut clip,
         &mut host,
     );
     app.handle_event(
@@ -1550,7 +1456,6 @@ fn pinned_working_set_fullscreen_flicking_zoom_overlay_and_tab_drag_to_split() {
             mods: Modifiers::NONE,
         },
         &mut raster,
-        &mut clip,
         &mut host,
     );
     verify(&mut app, &mut raster);
@@ -1562,7 +1467,6 @@ fn pinned_working_set_fullscreen_flicking_zoom_overlay_and_tab_drag_to_split() {
             mods: Modifiers::NONE,
         },
         &mut raster,
-        &mut clip,
         &mut host,
     );
     verify(&mut app, &mut raster);
@@ -1572,7 +1476,6 @@ fn pinned_working_set_fullscreen_flicking_zoom_overlay_and_tab_drag_to_split() {
     let send_ch = |app: &mut EditorApp,
                    ch: char,
                    raster: &mut BuiltinBitmapRasterizer,
-                   clip: &mut MemoryClipboard,
                    host: &mut HeadlessHost| {
         app.handle_event(
             InputEvent::KeyDown {
@@ -1581,12 +1484,11 @@ fn pinned_working_set_fullscreen_flicking_zoom_overlay_and_tab_drag_to_split() {
                 text: Some(ch.to_string()),
             },
             raster,
-            clip,
             host,
         );
     };
-    send_ch(&mut app, ' ', &mut raster, &mut clip, &mut host);
-    send_ch(&mut app, '1', &mut raster, &mut clip, &mut host);
+    send_ch(&mut app, ' ', &mut raster, &mut host);
+    send_ch(&mut app, '1', &mut raster, &mut host);
     assert_eq!(app.doc.file_name(), "a.rs");
 
     // `Ctrl+W o` collapses to single pane cleanly!
@@ -1600,10 +1502,9 @@ fn pinned_working_set_fullscreen_flicking_zoom_overlay_and_tab_drag_to_split() {
             text: None,
         },
         &mut raster,
-        &mut clip,
         &mut host,
     );
-    send_ch(&mut app, 'o', &mut raster, &mut clip, &mut host);
+    send_ch(&mut app, 'o', &mut raster, &mut host);
     assert_eq!(app.pane_count(), 1);
     assert!(!app.zoomed);
     verify(&mut app, &mut raster);
@@ -1620,9 +1521,7 @@ fn buffer_pool_dirty_quit_guard_strip_drag_reordering_and_ipc_pins() {
     fs.add_file("/repo/three.rs", b"fn three() {}\n".to_vec());
 
     let mut app = EditorApp::new(fs.clone(), 1120, 740, 2.0);
-    app.use_in_app_modal = true;
     let mut raster = BuiltinBitmapRasterizer;
-    let mut clip = MemoryClipboard::new();
     let mut host = HeadlessHost::new();
 
     app.set_sidebar_root(std::path::Path::new("/repo"));
@@ -1631,7 +1530,6 @@ fn buffer_pool_dirty_quit_guard_strip_drag_reordering_and_ipc_pins() {
     let (reply, _, _) = app.execute_ipc(
         &IpcCommand::Action("pin:/repo/one.rs".into()),
         &mut raster,
-        &mut clip,
         &mut host,
     );
     let IpcReply::Json(s) = reply else { panic!("expected json") };
@@ -1640,7 +1538,6 @@ fn buffer_pool_dirty_quit_guard_strip_drag_reordering_and_ipc_pins() {
     app.execute_ipc(
         &IpcCommand::Action("pin:/repo/two.rs".into()),
         &mut raster,
-        &mut clip,
         &mut host,
     );
     app.open_file(&PathBuf::from("/repo/three.rs"), &mut host).unwrap();
@@ -1671,7 +1568,6 @@ fn buffer_pool_dirty_quit_guard_strip_drag_reordering_and_ipc_pins() {
             mods: Modifiers::NONE,
         },
         &mut raster,
-        &mut clip,
         &mut host,
     );
     app.handle_event(
@@ -1681,7 +1577,6 @@ fn buffer_pool_dirty_quit_guard_strip_drag_reordering_and_ipc_pins() {
             mods: Modifiers::NONE,
         },
         &mut raster,
-        &mut clip,
         &mut host,
     );
     assert!(app.is_dragging());
@@ -1693,7 +1588,6 @@ fn buffer_pool_dirty_quit_guard_strip_drag_reordering_and_ipc_pins() {
             mods: Modifiers::NONE,
         },
         &mut raster,
-        &mut clip,
         &mut host,
     );
     assert_eq!(app.working_set.pinned.len(), 3);
@@ -1710,14 +1604,12 @@ fn buffer_pool_dirty_quit_guard_strip_drag_reordering_and_ipc_pins() {
     app.execute_ipc(
         &IpcCommand::Action("unpin:1".into()),
         &mut raster,
-        &mut clip,
         &mut host,
     );
     assert_eq!(app.working_set.pinned.len(), 2);
     app.execute_ipc(
         &IpcCommand::Action("jump-pin:1".into()),
         &mut raster,
-        &mut clip,
         &mut host,
     );
     assert_eq!(app.doc.file_name(), "one.rs");
@@ -1728,14 +1620,12 @@ fn buffer_pool_dirty_quit_guard_strip_drag_reordering_and_ipc_pins() {
     app.execute_ipc(
         &IpcCommand::Action("zoom".into()),
         &mut raster,
-        &mut clip,
         &mut host,
     );
     assert!(app.zoomed);
     app.execute_ipc(
         &IpcCommand::Action("zoom".into()),
         &mut raster,
-        &mut clip,
         &mut host,
     );
     assert!(!app.zoomed);
@@ -1746,14 +1636,12 @@ fn buffer_pool_dirty_quit_guard_strip_drag_reordering_and_ipc_pins() {
             text: Some("// dirty_split\n".into()),
         },
         &mut raster,
-        &mut clip,
         &mut host,
     );
     assert!(app.doc.is_dirty());
     app.handle_event(
         InputEvent::Command(AppCommand::CloseTab),
         &mut raster,
-        &mut clip,
         &mut host,
     );
     assert!(!app.is_split(), "Cmd+W in unzoomed split closes split pane");
@@ -1767,7 +1655,6 @@ fn buffer_pool_dirty_quit_guard_strip_drag_reordering_and_ipc_pins() {
             text: Some("// dirty_one\n".into()),
         },
         &mut raster,
-        &mut clip,
         &mut host,
     );
     app.open_file(&PathBuf::from("/repo/three.rs"), &mut host).unwrap();
@@ -1777,7 +1664,6 @@ fn buffer_pool_dirty_quit_guard_strip_drag_reordering_and_ipc_pins() {
     let (reply, _, quit_now) = app.execute_ipc(
         &IpcCommand::Quit { force: false },
         &mut raster,
-        &mut clip,
         &mut host,
     );
     assert!(!quit_now);
@@ -1793,7 +1679,6 @@ fn buffer_pool_dirty_quit_guard_strip_drag_reordering_and_ipc_pins() {
             text: Some("d".into()),
         },
         &mut raster,
-        &mut clip,
         &mut host,
     );
     assert!(app.confirm_modal.visible, "must prompt for second dirty parked buffer too");
@@ -1807,7 +1692,6 @@ fn buffer_pool_dirty_quit_guard_strip_drag_reordering_and_ipc_pins() {
             text: Some("d".into()),
         },
         &mut raster,
-        &mut clip,
         &mut host,
     );
     assert!(!app.confirm_modal.visible);
@@ -1817,7 +1701,6 @@ fn buffer_pool_dirty_quit_guard_strip_drag_reordering_and_ipc_pins() {
     app.handle_event(
         InputEvent::Command(AppCommand::CloseTab),
         &mut raster,
-        &mut clip,
         &mut host,
     );
     assert_eq!(app.working_set.len(), 1);
@@ -1834,8 +1717,8 @@ fn syntax_cli_ipc_overrides_styles_ext_map_and_plugin_line_comments() {
     fs.add_file("/repo/sketch.ino", b"void setup() { int x = 42; }\n".to_vec());
 
     let mut app = EditorApp::new(fs.clone(), 900, 600, 2.0);
+    app.set_host_info(editor_platform::HostInfo { state_dir: Some(PathBuf::from("/state")), ..Default::default() });
     let mut raster = BuiltinBitmapRasterizer;
-    let mut clip = MemoryClipboard::new();
     let mut host = HeadlessHost::new();
 
     // 1. SQL file auto-detects `sql` plugin and `⌘/` uses `-- ` from LanguageMeta!
@@ -1844,14 +1727,12 @@ fn syntax_cli_ipc_overrides_styles_ext_map_and_plugin_line_comments() {
     app.handle_event(
         InputEvent::Command(AppCommand::ToggleComment),
         &mut raster,
-        &mut clip,
         &mut host,
     );
     assert_eq!(app.doc.line_content(0).unwrap(), "-- SELECT 1;");
     app.handle_event(
         InputEvent::Command(AppCommand::ToggleComment),
         &mut raster,
-        &mut clip,
         &mut host,
     );
     assert_eq!(app.doc.line_content(0).unwrap(), "SELECT 1;");
@@ -1860,7 +1741,6 @@ fn syntax_cli_ipc_overrides_styles_ext_map_and_plugin_line_comments() {
     let (reply, _, _) = app.execute_ipc(
         &IpcCommand::Action("syntax-list".into()),
         &mut raster,
-        &mut clip,
         &mut host,
     );
     match reply {
@@ -1880,7 +1760,6 @@ fn syntax_cli_ipc_overrides_styles_ext_map_and_plugin_line_comments() {
     let (reply, _, _) = app.execute_ipc(
         &IpcCommand::Action("syntax-map:ino=cpp".into()),
         &mut raster,
-        &mut clip,
         &mut host,
     );
     assert!(matches!(reply, IpcReply::Json(_)));
@@ -1890,7 +1769,6 @@ fn syntax_cli_ipc_overrides_styles_ext_map_and_plugin_line_comments() {
     let (reply, _, _) = app.execute_ipc(
         &IpcCommand::Action("syntax-style:studio".into()),
         &mut raster,
-        &mut clip,
         &mut host,
     );
     match reply {
@@ -1903,7 +1781,6 @@ fn syntax_cli_ipc_overrides_styles_ext_map_and_plugin_line_comments() {
     let (reply, _, _) = app.execute_ipc(
         &IpcCommand::Action("syntax-color:dark:comment:#55aa77:italic".into()),
         &mut raster,
-        &mut clip,
         &mut host,
     );
     match reply {
@@ -1917,7 +1794,6 @@ fn syntax_cli_ipc_overrides_styles_ext_map_and_plugin_line_comments() {
             "syntax-theme-json:{\"preset\":\"warm\",\"light\":{\"keyword\":\"#772244 bold\",\"string\":{\"color\":\"#115533\",\"style\":\"normal\"}},\"dark\":{\"keyword\":\"#ffaa88 bold\"}}".into(),
         ),
         &mut raster,
-        &mut clip,
         &mut host,
     );
     match reply {
@@ -1937,8 +1813,10 @@ fn syntax_cli_ipc_overrides_styles_ext_map_and_plugin_line_comments() {
     assert_eq!(kw_font, editor_platform::FontStyle::MonoBold);
 
     // 7. Reloading preferences into a fresh EditorApp restores preset, overrides, AND ext map!
+    app.flush_prefs(); // what quitting does
     let mut app2 = EditorApp::new(fs, 900, 600, 2.0);
-    app2.load_preferences(&host);
+    app2.set_host_info(editor_platform::HostInfo { state_dir: Some(PathBuf::from("/state")), ..Default::default() });
+    app2.load_preferences();
     assert_eq!(app2.syntax_theme.preset, editor_render::SyntaxThemePreset::Warm);
     app2.set_theme_preference(editor_platform::ThemePreference::Light);
     let (kw2, _) = app2.active_theme().syntax_font_style(editor_core::TokenKind::Keyword);
@@ -1954,7 +1832,6 @@ fn syntax_cli_ipc_overrides_styles_ext_map_and_plugin_line_comments() {
     let (reply, _, _) = app2.execute_ipc(
         &IpcCommand::Action("syntax-reset:all".into()),
         &mut raster,
-        &mut clip,
         &mut host,
     );
     assert!(matches!(reply, IpcReply::Json(_)));
@@ -1964,7 +1841,6 @@ fn syntax_cli_ipc_overrides_styles_ext_map_and_plugin_line_comments() {
     let (reply, _, _) = app2.execute_ipc(
         &IpcCommand::Action("syntax-set:rust".into()),
         &mut raster,
-        &mut clip,
         &mut host,
     );
     assert!(matches!(reply, IpcReply::Json(_)));
@@ -1974,7 +1850,6 @@ fn syntax_cli_ipc_overrides_styles_ext_map_and_plugin_line_comments() {
 #[test]
 fn remembers_last_opened_folder_across_restarts_and_handles_missing_dir() {
     use editor_platform::ipc::IpcCommand;
-    use editor_platform::PlatformHost;
     use std::path::Path;
 
     let fs = Arc::new(MemoryFileSystem::new());
@@ -1983,34 +1858,33 @@ fn remembers_last_opened_folder_across_restarts_and_handles_missing_dir() {
 
     let mut host = HeadlessHost::new();
     let mut raster = BuiltinBitmapRasterizer;
-    let mut clip = MemoryClipboard::new();
 
-    // 1. Opening a folder persists `LastFolder` in host preferences.
+    // 1. Opening a folder persists `LastFolder` in the preferences.
+    let info = editor_platform::HostInfo {
+        state_dir: Some(PathBuf::from("/state")),
+        ..Default::default()
+    };
     let mut app1 = EditorApp::new(fs.clone(), 900, 600, 2.0);
+    app1.set_host_info(info.clone());
     app1.open_path_or_dir(&PathBuf::from("/workspace/project_a"), &mut host)
         .unwrap();
     assert_eq!(app1.sidebar.root(), Some(Path::new("/workspace/project_a")));
-    assert_eq!(
-        host.load_pref("LastFolder").as_deref(),
-        Some("/workspace/project_a")
-    );
+    assert_eq!(app1.pref("LastFolder"), Some("/workspace/project_a"));
 
     // 2. Switching folder via IPC `OpenFolder` updates `LastFolder` immediately.
     let _ = app1.execute_ipc(
         &IpcCommand::OpenFolder(PathBuf::from("/workspace/project_b/sub")),
         &mut raster,
-        &mut clip,
         &mut host,
     );
-    assert_eq!(
-        host.load_pref("LastFolder").as_deref(),
-        Some("/workspace/project_b/sub")
-    );
+    assert_eq!(app1.pref("LastFolder"), Some("/workspace/project_b/sub"));
+    app1.handle_will_terminate(&mut host);
 
     // 3. Launching a fresh EditorApp restores the exact last opened folder cleanly!
     let mut app2 = EditorApp::new(fs.clone(), 1400, 900, 2.0);
+    app2.set_host_info(info.clone());
     assert_eq!(app2.sidebar.root(), None);
-    app2.load_preferences(&host);
+    app2.load_preferences();
     assert_eq!(
         app2.sidebar.root(),
         Some(Path::new("/workspace/project_b/sub"))
@@ -2018,9 +1892,11 @@ fn remembers_last_opened_folder_across_restarts_and_handles_missing_dir() {
     assert!(app2.sidebar.is_visible());
 
     // 4. If the persisted folder was deleted before next launch, startup degrades gracefully!
-    host.save_pref("LastFolder", "/workspace/deleted_folder");
+    app2.set_pref("LastFolder", "/workspace/deleted_folder");
+    app2.flush_prefs();
     let mut app3 = EditorApp::new(fs, 900, 600, 2.0);
-    app3.load_preferences(&host);
+    app3.set_host_info(info);
+    app3.load_preferences();
     assert_eq!(app3.sidebar.root(), None);
 }
 
@@ -2035,7 +1911,6 @@ fn sidebar_hover_exit_and_caret_blink_never_desync_swapchain() {
     let (w, h, scale) = (1400u32, 800u32, 2.0f32);
     let mut app = EditorApp::new(fs.clone(), w, h, scale);
     let mut raster = BuiltinBitmapRasterizer;
-    let mut clip = MemoryClipboard::new();
     let mut host = HeadlessHost::new();
 
     app.open_path_or_dir(&PathBuf::from("/repo/alpha.rs"), &mut host)
@@ -2100,7 +1975,6 @@ fn sidebar_hover_exit_and_caret_blink_never_desync_swapchain() {
             mods: Modifiers::NONE,
         },
         &mut raster,
-        &mut clip,
         &mut host,
     );
     assert!(app.is_dirty_frame(), "hovering sidebar row must mark dirty");
@@ -2114,7 +1988,6 @@ fn sidebar_hover_exit_and_caret_blink_never_desync_swapchain() {
             mods: Modifiers::NONE,
         },
         &mut raster,
-        &mut clip,
         &mut host,
     );
     assert!(!app.is_dirty_frame(), "same-row mouse move must not repaint redundantly");
@@ -2127,7 +2000,6 @@ fn sidebar_hover_exit_and_caret_blink_never_desync_swapchain() {
             mods: Modifiers::NONE,
         },
         &mut raster,
-        &mut clip,
         &mut host,
     );
     assert!(app.is_dirty_frame(), "moving onto resize edge must clear sidebar hover & mark dirty");
@@ -2141,7 +2013,6 @@ fn sidebar_hover_exit_and_caret_blink_never_desync_swapchain() {
             mods: Modifiers::NONE,
         },
         &mut raster,
-        &mut clip,
         &mut host,
     );
     present_if_dirty_and_verify(&mut app, &mut raster, "enter_editor_pane");
@@ -2155,7 +2026,6 @@ fn sidebar_hover_exit_and_caret_blink_never_desync_swapchain() {
             mods: Modifiers::NONE,
         },
         &mut raster,
-        &mut clip,
         &mut host,
     );
     present_if_dirty_and_verify(&mut app, &mut raster, "rehover_sidebar_beta");
@@ -2167,21 +2037,14 @@ fn sidebar_hover_exit_and_caret_blink_never_desync_swapchain() {
             mods: Modifiers::NONE,
         },
         &mut raster,
-        &mut clip,
         &mut host,
     );
     assert!(app.is_dirty_frame(), "jumping from sidebar to editor must clear hover & mark dirty");
     present_if_dirty_and_verify(&mut app, &mut raster, "jump_to_editor");
 
     for tick in 1..=6u64 {
-        app.handle_event(
-            InputEvent::Tick {
-                now_ms: tick * 600,
-            },
-            &mut raster,
-            &mut clip,
-            &mut host,
-        );
+        host.now_ms = tick * 600;
+        app.handle_event(InputEvent::Wake, &mut raster, &mut host);
         present_if_dirty_and_verify(&mut app, &mut raster, &format!("caret_blink_{tick}"));
     }
 
@@ -2194,7 +2057,6 @@ fn sidebar_hover_exit_and_caret_blink_never_desync_swapchain() {
             mods: Modifiers::NONE,
         },
         &mut raster,
-        &mut clip,
         &mut host,
     );
     present_if_dirty_and_verify(&mut app, &mut raster, "hover_tab_strip");
@@ -2206,7 +2068,6 @@ fn sidebar_hover_exit_and_caret_blink_never_desync_swapchain() {
             mods: Modifiers::NONE,
         },
         &mut raster,
-        &mut clip,
         &mut host,
     );
     present_if_dirty_and_verify(&mut app, &mut raster, "tab_strip_to_sidebar");
@@ -2218,7 +2079,6 @@ fn sidebar_hover_exit_and_caret_blink_never_desync_swapchain() {
             mods: Modifiers::NONE,
         },
         &mut raster,
-        &mut clip,
         &mut host,
     );
     assert!(app.is_dirty_frame(), "window mouseExited must clear sidebar hover");
@@ -2243,10 +2103,10 @@ fn per_folder_session_restore_lru_tab_cap_and_cursor_memory() {
 
     let mut host = HeadlessHost::new();
     let mut raster = BuiltinBitmapRasterizer;
-    let mut clip = MemoryClipboard::new();
 
     // 1. Open Project A, pin f1 & f2, move cursor in f3 to line 2, and open f1..f10 (default cap = 8)!
     let mut app1 = EditorApp::new(fs.clone(), 900, 600, 2.0);
+    app1.set_host_info(editor_platform::HostInfo { state_dir: Some(PathBuf::from("/state")), ..Default::default() });
     assert_eq!(app1.max_open_tabs, 8);
     app1.open_folder(Path::new("/ws/proj_a"), &mut host);
 
@@ -2275,7 +2135,6 @@ fn per_folder_session_restore_lru_tab_cap_and_cursor_memory() {
             text: Some("// dirty\n".into()),
         },
         &mut raster,
-        &mut clip,
         &mut host,
     );
     assert!(app1.doc.is_dirty());
@@ -2317,8 +2176,10 @@ fn per_folder_session_restore_lru_tab_cap_and_cursor_memory() {
 
     // 3. Simulate full app restart (`EditorApp::new` + `load_preferences`):
     //    restores LastFolder (Project A), pins f1/f2 in exact order, open tabs, active file & cursor!
+    app1.flush_prefs(); // what quitting does
     let mut app2 = EditorApp::new(fs.clone(), 900, 600, 2.0);
-    app2.load_preferences(&host);
+    app2.set_host_info(editor_platform::HostInfo { state_dir: Some(PathBuf::from("/state")), ..Default::default() });
+    app2.load_preferences();
     assert_eq!(app2.sidebar.root(), Some(Path::new("/ws/proj_a")));
     assert_eq!(app2.working_set.pinned.len(), 2);
     assert_eq!(app2.doc.path(), Some(Path::new("/ws/proj_a/f1.rs")));
@@ -2328,7 +2189,6 @@ fn per_folder_session_restore_lru_tab_cap_and_cursor_memory() {
     let _ = app2.execute_ipc(
         &IpcCommand::Action("max-tabs:4".into()),
         &mut raster,
-        &mut clip,
         &mut host,
     );
     assert_eq!(app2.max_open_tabs, 4);
@@ -2344,15 +2204,12 @@ fn close_window_respects_dirty_guard_saves_session_and_uses_os_host_policy() {
     let fs = Arc::new(MemoryFileSystem::new());
     fs.add_file("/ws/a.rs", b"fn main() {}\n".to_vec());
 
-    // 1. macOS policy (`stay_alive_on_close = true`): CloseWindow hides window WITHOUT quitting,
+    // 1. macOS conventions (the default): CloseWindow hides the window WITHOUT quitting,
     //    while checking dirty buffers first and saving session!
     let mut mac_host = HeadlessHost::new();
-    mac_host.stay_alive_on_close = true;
     let mut raster = BuiltinBitmapRasterizer;
-    let mut clip = MemoryClipboard::new();
 
     let mut app = EditorApp::new(fs.clone(), 900, 600, 2.0);
-    app.use_in_app_modal = true;
     app.open_file(Path::new("/ws/a.rs"), &mut mac_host).unwrap();
 
     // Make dirty -> CloseWindow MUST prompt instead of closing immediately!
@@ -2363,17 +2220,15 @@ fn close_window_respects_dirty_guard_saves_session_and_uses_os_host_policy() {
             text: Some("// edit\n".into()),
         },
         &mut raster,
-        &mut clip,
         &mut mac_host,
     );
     app.handle_event(
         InputEvent::Command(AppCommand::CloseWindow),
         &mut raster,
-        &mut clip,
         &mut mac_host,
     );
     assert!(app.confirm_modal.visible, "CloseWindow must guard dirty buffers");
-    assert!(!mac_host.close_window_requested);
+    assert!(!mac_host.window_hidden);
     assert!(!mac_host.quit_requested);
 
     // Discard -> closes window while keeping app resident in Dock!
@@ -2384,33 +2239,33 @@ fn close_window_respects_dirty_guard_saves_session_and_uses_os_host_policy() {
             text: Some("d".into()),
         },
         &mut raster,
-        &mut clip,
         &mut mac_host,
     );
     assert!(!app.confirm_modal.visible);
-    assert!(mac_host.close_window_requested);
+    assert!(mac_host.window_hidden);
     assert!(!mac_host.quit_requested, "macOS CloseWindow must stay alive in Dock");
 
     // Explicit Cmd+Q (`Quit`) terminates the process!
     app.handle_event(
         InputEvent::Command(AppCommand::Quit),
         &mut raster,
-        &mut clip,
         &mut mac_host,
     );
     assert!(mac_host.quit_requested);
 
-    // 2. Default Linux/Windows policy (`stay_alive_on_close = false`):
-    //    Final Cmd+W on a clean empty Untitled buffer closes the window AND quits the app!
+    // 2. Linux/Windows conventions: the final close on a clean empty Untitled buffer quits.
     let mut win_linux_host = HeadlessHost::new();
     let mut app2 = EditorApp::new(fs, 900, 600, 2.0);
+    app2.set_host_info(editor_platform::HostInfo {
+        os: editor_platform::Os::Linux,
+        ..Default::default()
+    });
     app2.handle_event(
         InputEvent::Command(AppCommand::CloseTab),
         &mut raster,
-        &mut clip,
         &mut win_linux_host,
     );
-    assert!(win_linux_host.close_window_requested);
+    assert!(!win_linux_host.window_hidden);
     assert!(
         win_linux_host.quit_requested,
         "non-macOS hosts default to quitting when closing the last window"
@@ -2429,8 +2284,8 @@ fn sidebar_moves_left_right_minimizes_and_auto_minimizes_on_narrow_window() {
 
     // Start wide (`1000x600` pt @ 2x -> `2000x1200` px).
     let mut app = EditorApp::new(fs.clone(), 2000, 1200, 2.0);
+    app.set_host_info(editor_platform::HostInfo { state_dir: Some(PathBuf::from("/state")), ..Default::default() });
     let mut raster = BuiltinBitmapRasterizer;
-    let mut clip = MemoryClipboard::new();
     let mut host = HeadlessHost::new();
 
     app.open_file(Path::new("/repo/main.rs"), &mut host).unwrap();
@@ -2444,7 +2299,6 @@ fn sidebar_moves_left_right_minimizes_and_auto_minimizes_on_narrow_window() {
     app.handle_event(
         InputEvent::Command(AppCommand::ToggleSidebarSide),
         &mut raster,
-        &mut clip,
         &mut host,
     );
     app.render(&mut raster);
@@ -2465,7 +2319,6 @@ fn sidebar_moves_left_right_minimizes_and_auto_minimizes_on_narrow_window() {
             mods: Modifiers::NONE,
         },
         &mut raster,
-        &mut clip,
         &mut host,
     );
     app.handle_event(
@@ -2475,7 +2328,6 @@ fn sidebar_moves_left_right_minimizes_and_auto_minimizes_on_narrow_window() {
             mods: Modifiers::NONE,
         },
         &mut raster,
-        &mut clip,
         &mut host,
     );
     app.handle_event(
@@ -2486,7 +2338,6 @@ fn sidebar_moves_left_right_minimizes_and_auto_minimizes_on_narrow_window() {
             mods: Modifiers::NONE,
         },
         &mut raster,
-        &mut clip,
         &mut host,
     );
     assert!((app.sidebar.width_pt() - 300.0).abs() <= 1.0);
@@ -2499,7 +2350,6 @@ fn sidebar_moves_left_right_minimizes_and_auto_minimizes_on_narrow_window() {
             scale: 2.0,
         },
         &mut raster,
-        &mut clip,
         &mut host,
     );
     app.render(&mut raster);
@@ -2520,7 +2370,6 @@ fn sidebar_moves_left_right_minimizes_and_auto_minimizes_on_narrow_window() {
             mods: Modifiers::NONE,
         },
         &mut raster,
-        &mut clip,
         &mut host,
     );
     assert!(app.sidebar.is_visible(), "explicit expand click while narrow must open sidebar");
@@ -2533,7 +2382,6 @@ fn sidebar_moves_left_right_minimizes_and_auto_minimizes_on_narrow_window() {
             scale: 2.0,
         },
         &mut raster,
-        &mut clip,
         &mut host,
     );
     assert!(app.sidebar.is_visible());
@@ -2546,7 +2394,6 @@ fn sidebar_moves_left_right_minimizes_and_auto_minimizes_on_narrow_window() {
             scale: 2.0,
         },
         &mut raster,
-        &mut clip,
         &mut host,
     );
     assert!(!app.sidebar.is_visible());
@@ -2559,7 +2406,6 @@ fn sidebar_moves_left_right_minimizes_and_auto_minimizes_on_narrow_window() {
             scale: 2.0,
         },
         &mut raster,
-        &mut clip,
         &mut host,
     );
     assert!(app.sidebar.is_visible(), "widening back must auto-restore sidebar");
@@ -2568,7 +2414,6 @@ fn sidebar_moves_left_right_minimizes_and_auto_minimizes_on_narrow_window() {
     app.handle_event(
         InputEvent::Command(AppCommand::ToggleSidebar),
         &mut raster,
-        &mut clip,
         &mut host,
     );
     assert!(!app.sidebar.is_visible());
@@ -2579,7 +2424,6 @@ fn sidebar_moves_left_right_minimizes_and_auto_minimizes_on_narrow_window() {
             scale: 2.0,
         },
         &mut raster,
-        &mut clip,
         &mut host,
     );
     app.handle_event(
@@ -2589,7 +2433,6 @@ fn sidebar_moves_left_right_minimizes_and_auto_minimizes_on_narrow_window() {
             scale: 2.0,
         },
         &mut raster,
-        &mut clip,
         &mut host,
     );
     assert!(
@@ -2598,13 +2441,14 @@ fn sidebar_moves_left_right_minimizes_and_auto_minimizes_on_narrow_window() {
     );
 
     // 5. Preference persistence restores `SidebarSide::Right`, and IPC `sidebar-left` switches back.
+    app.flush_prefs(); // what quitting does
     let mut app2 = EditorApp::new(fs, 2000, 1200, 2.0);
-    app2.load_preferences(&host);
+    app2.set_host_info(editor_platform::HostInfo { state_dir: Some(PathBuf::from("/state")), ..Default::default() });
+    app2.load_preferences();
     assert_eq!(app2.sidebar.side(), SidebarSide::Right);
     let _ = app2.execute_ipc(
         &IpcCommand::Action("sidebar-left".into()),
         &mut raster,
-        &mut clip,
         &mut host,
     );
     assert_eq!(app2.sidebar.side(), SidebarSide::Left);
@@ -2623,7 +2467,6 @@ fn pane_dividers_and_sidebar_resize_handles_double_click_reset_and_ipc() {
 
     let mut app = EditorApp::new(fs.clone(), 2000, 1200, 2.0);
     let mut raster = BuiltinBitmapRasterizer;
-    let mut clip = MemoryClipboard::new();
     let mut host = HeadlessHost::new();
 
     app.open_file(Path::new("/repo/a.rs"), &mut host).unwrap();
@@ -2650,7 +2493,6 @@ fn pane_dividers_and_sidebar_resize_handles_double_click_reset_and_ipc() {
             mods: Modifiers::NONE,
         },
         &mut raster,
-        &mut clip,
         &mut host,
     );
     assert_eq!(host.cursor, Some(CursorShape::ResizeHorizontal));
@@ -2668,7 +2510,6 @@ fn pane_dividers_and_sidebar_resize_handles_double_click_reset_and_ipc() {
             mods: Modifiers::NONE,
         },
         &mut raster,
-        &mut clip,
         &mut host,
     );
     app.handle_event(
@@ -2678,7 +2519,6 @@ fn pane_dividers_and_sidebar_resize_handles_double_click_reset_and_ipc() {
             mods: Modifiers::NONE,
         },
         &mut raster,
-        &mut clip,
         &mut host,
     );
     app.handle_event(
@@ -2689,7 +2529,6 @@ fn pane_dividers_and_sidebar_resize_handles_double_click_reset_and_ipc() {
             mods: Modifiers::NONE,
         },
         &mut raster,
-        &mut clip,
         &mut host,
     );
     assert!((app.arrangement.col_ratio - 0.30).abs() < 0.02);
@@ -2712,7 +2551,6 @@ fn pane_dividers_and_sidebar_resize_handles_double_click_reset_and_ipc() {
             mods: Modifiers::NONE,
         },
         &mut raster,
-        &mut clip,
         &mut host,
     );
     assert!((app.arrangement.col_ratio - 0.50).abs() < 0.001);
@@ -2739,7 +2577,6 @@ fn pane_dividers_and_sidebar_resize_handles_double_click_reset_and_ipc() {
             mods: Modifiers::NONE,
         },
         &mut raster,
-        &mut clip,
         &mut host,
     );
     app.handle_event(
@@ -2749,7 +2586,6 @@ fn pane_dividers_and_sidebar_resize_handles_double_click_reset_and_ipc() {
             mods: Modifiers::NONE,
         },
         &mut raster,
-        &mut clip,
         &mut host,
     );
     app.handle_event(
@@ -2760,7 +2596,6 @@ fn pane_dividers_and_sidebar_resize_handles_double_click_reset_and_ipc() {
             mods: Modifiers::NONE,
         },
         &mut raster,
-        &mut clip,
         &mut host,
     );
     let row_col = match row_div.axis {
@@ -2785,7 +2620,6 @@ fn pane_dividers_and_sidebar_resize_handles_double_click_reset_and_ipc() {
             mods: Modifiers::NONE,
         },
         &mut raster,
-        &mut clip,
         &mut host,
     );
     assert!((app.arrangement.row_ratio[row_col] - 0.50).abs() < 0.001);
@@ -2795,7 +2629,6 @@ fn pane_dividers_and_sidebar_resize_handles_double_click_reset_and_ipc() {
     let (reply, _, _) = app.execute_ipc(
         &IpcCommand::Action("sidebar-width:340".into()),
         &mut raster,
-        &mut clip,
         &mut host,
     );
     match reply {
@@ -2814,7 +2647,6 @@ fn pane_dividers_and_sidebar_resize_handles_double_click_reset_and_ipc() {
             mods: Modifiers::NONE,
         },
         &mut raster,
-        &mut clip,
         &mut host,
     );
     assert!((app.sidebar.width_pt() - 220.0).abs() < 0.5);
@@ -2834,7 +2666,6 @@ fn pane_dividers_and_sidebar_resize_handles_double_click_reset_and_ipc() {
             mods: Modifiers::NONE,
         },
         &mut raster,
-        &mut clip,
         &mut host,
     );
     assert!(!app.sidebar.is_visible(), "clicking left header toggle icon hides sidebar");
@@ -2848,7 +2679,6 @@ fn pane_dividers_and_sidebar_resize_handles_double_click_reset_and_ipc() {
             mods: Modifiers::NONE,
         },
         &mut raster,
-        &mut clip,
         &mut host,
     );
     assert!(
@@ -2859,7 +2689,6 @@ fn pane_dividers_and_sidebar_resize_handles_double_click_reset_and_ipc() {
     let (reply, _, _) = app.execute_ipc(
         &IpcCommand::Action("pane-ratio:cols=35%".into()),
         &mut raster,
-        &mut clip,
         &mut host,
     );
     match reply {
@@ -2869,7 +2698,6 @@ fn pane_dividers_and_sidebar_resize_handles_double_click_reset_and_ipc() {
     let _ = app.execute_ipc(
         &IpcCommand::Action("pane-ratio:rows:1=0.7".into()),
         &mut raster,
-        &mut clip,
         &mut host,
     );
     assert!((app.arrangement.row_ratio[1] - 0.70).abs() < 0.001);
@@ -2877,7 +2705,6 @@ fn pane_dividers_and_sidebar_resize_handles_double_click_reset_and_ipc() {
     let _ = app.execute_ipc(
         &IpcCommand::Action("pane-ratio:reset".into()),
         &mut raster,
-        &mut clip,
         &mut host,
     );
     assert!((app.arrangement.col_ratio - 0.5).abs() < 0.001);
@@ -2892,19 +2719,11 @@ fn command_palette_fuzzy_searches_and_runs_keymap_and_extra_commands() {
     let fs = Arc::new(MemoryFileSystem::new());
     let mut app = EditorApp::new(fs, 1400, 900, 2.0);
     let mut raster = BuiltinBitmapRasterizer;
-    let mut clip = MemoryClipboard::new();
     let mut host = HeadlessHost::new();
 
-    // Open Command Palette via `⇧⌘P` (or `Ctrl+Shift+P` on non-macOS).
+    // Open Command Palette via `⇧⌘P`.
     let mut open_mods = Modifiers::NONE;
-    #[cfg(target_os = "macos")]
-    {
-        open_mods.meta = true;
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        open_mods.ctrl = true;
-    }
+    open_mods.meta = true; // ⌘ under the default (Mac) conventions
     open_mods.shift = true;
     app.handle_event(
         InputEvent::KeyDown {
@@ -2913,7 +2732,6 @@ fn command_palette_fuzzy_searches_and_runs_keymap_and_extra_commands() {
             text: None,
         },
         &mut raster,
-        &mut clip,
         &mut host,
     );
     assert_eq!(app.palette.mode, PaletteMode::Commands);
@@ -2929,7 +2747,6 @@ fn command_palette_fuzzy_searches_and_runs_keymap_and_extra_commands() {
                 text: Some(ch.to_string()),
             },
             &mut raster,
-            &mut clip,
             &mut host,
         );
     }
@@ -2942,7 +2759,6 @@ fn command_palette_fuzzy_searches_and_runs_keymap_and_extra_commands() {
             text: None,
         },
         &mut raster,
-        &mut clip,
         &mut host,
     );
     assert_eq!(app.palette.mode, PaletteMode::Closed);
@@ -2952,7 +2768,6 @@ fn command_palette_fuzzy_searches_and_runs_keymap_and_extra_commands() {
     let _ = app.execute_ipc(
         &editor_platform::ipc::IpcCommand::Action("command-palette".into()),
         &mut raster,
-        &mut clip,
         &mut host,
     );
     assert_eq!(app.palette.mode, PaletteMode::Commands);
@@ -2964,7 +2779,6 @@ fn command_palette_fuzzy_searches_and_runs_keymap_and_extra_commands() {
                 text: Some(ch.to_string()),
             },
             &mut raster,
-            &mut clip,
             &mut host,
         );
     }
@@ -2975,7 +2789,6 @@ fn command_palette_fuzzy_searches_and_runs_keymap_and_extra_commands() {
             text: None,
         },
         &mut raster,
-        &mut clip,
         &mut host,
     );
     assert_eq!(app.sidebar.side(), SidebarSide::Right);
@@ -2988,13 +2801,11 @@ fn auto_pairs_skip_over_wrap_paired_backspace_and_smart_enter() {
     let fs = Arc::new(MemoryFileSystem::new());
     let mut app = EditorApp::new(fs, 1200, 800, 2.0);
     let mut raster = BuiltinBitmapRasterizer;
-    let mut clip = MemoryClipboard::new();
     let mut host = HeadlessHost::new();
 
     let type_char = |app: &mut EditorApp,
                      ch: char,
                      raster: &mut BuiltinBitmapRasterizer,
-                     clip: &mut MemoryClipboard,
                      host: &mut HeadlessHost| {
         app.handle_event(
             InputEvent::KeyDown {
@@ -3003,7 +2814,6 @@ fn auto_pairs_skip_over_wrap_paired_backspace_and_smart_enter() {
                 text: Some(ch.to_string()),
             },
             raster,
-            clip,
             host,
         );
     };
@@ -3017,7 +2827,7 @@ fn auto_pairs_skip_over_wrap_paired_backspace_and_smart_enter() {
 
     // 1. Auto-close `{` and smart Enter between `{|}` -> indented body line + closing brace!
     for ch in "fn f() {".chars() {
-        type_char(&mut app, ch, &mut raster, &mut clip, &mut host);
+        type_char(&mut app, ch, &mut raster, &mut host);
     }
     assert_eq!(doc_text(&mut app), "fn f() {}");
     assert_eq!(app.caret, 8);
@@ -3029,14 +2839,13 @@ fn auto_pairs_skip_over_wrap_paired_backspace_and_smart_enter() {
             text: None,
         },
         &mut raster,
-        &mut clip,
         &mut host,
     );
     assert_eq!(doc_text(&mut app), "fn f() {\n    \n}");
     assert_eq!(app.doc.byte_to_line_col(app.caret), (1, 4));
 
     // 2. Skip-over closing delimiter + paired Backspace.
-    type_char(&mut app, '(', &mut raster, &mut clip, &mut host);
+    type_char(&mut app, '(', &mut raster, &mut host);
     assert_eq!(doc_text(&mut app), "fn f() {\n    ()\n}");
     // Backspace deletes both `(` and `)`!
     app.handle_event(
@@ -3046,14 +2855,13 @@ fn auto_pairs_skip_over_wrap_paired_backspace_and_smart_enter() {
             text: None,
         },
         &mut raster,
-        &mut clip,
         &mut host,
     );
     assert_eq!(doc_text(&mut app), "fn f() {\n    \n}");
 
     // Type `("ok")` -> typing closing `"` and `)` skips over without doubling!
     for ch in "(\"ok\")".chars() {
-        type_char(&mut app, ch, &mut raster, &mut clip, &mut host);
+        type_char(&mut app, ch, &mut raster, &mut host);
     }
     assert_eq!(doc_text(&mut app), "fn f() {\n    (\"ok\")\n}");
 
@@ -3061,7 +2869,7 @@ fn auto_pairs_skip_over_wrap_paired_backspace_and_smart_enter() {
     let pos = doc_text(&mut app).find("ok").unwrap() as u64;
     app.anchor = pos;
     app.caret = pos + 2;
-    type_char(&mut app, '[', &mut raster, &mut clip, &mut host);
+    type_char(&mut app, '[', &mut raster, &mut host);
     assert_eq!(doc_text(&mut app), "fn f() {\n    (\"[ok]\")\n}");
     assert_eq!(app.anchor, pos + 1);
     assert_eq!(app.caret, pos + 3);
@@ -3071,7 +2879,7 @@ fn auto_pairs_skip_over_wrap_paired_backspace_and_smart_enter() {
     app.caret = 0;
     app.anchor = 0;
     for ch in "don't".chars() {
-        type_char(&mut app, ch, &mut raster, &mut clip, &mut host);
+        type_char(&mut app, ch, &mut raster, &mut host);
     }
     assert_eq!(doc_text(&mut app), "don't");
 }
@@ -3085,8 +2893,9 @@ fn sidebar_file_operations_create_rename_delete_and_context_menu() {
     fs.add_file("/proj/main.rs", b"fn main() {}\n".to_vec());
 
     let mut app = EditorApp::new(fs.clone(), 1400, 900, 2.0);
+    let services = FakeServices::new();
+    app.set_services(Some(services.clone()));
     let mut raster = BuiltinBitmapRasterizer;
-    let mut clip = MemoryClipboard::new();
     let mut host = HeadlessHost::new();
 
     app.open_folder(Path::new("/proj"), &mut host);
@@ -3097,7 +2906,6 @@ fn sidebar_file_operations_create_rename_delete_and_context_menu() {
     let _ = app.execute_ipc(
         &editor_platform::ipc::IpcCommand::Action("sidebar-new-file".into()),
         &mut raster,
-        &mut clip,
         &mut host,
     );
     assert!(app.sidebar.is_prompt_open());
@@ -3110,7 +2918,6 @@ fn sidebar_file_operations_create_rename_delete_and_context_menu() {
                 text: Some(ch.to_string()),
             },
             &mut raster,
-            &mut clip,
             &mut host,
         );
     }
@@ -3121,7 +2928,6 @@ fn sidebar_file_operations_create_rename_delete_and_context_menu() {
             text: None,
         },
         &mut raster,
-        &mut clip,
         &mut host,
     );
     assert!(!app.sidebar.is_prompt_open());
@@ -3134,7 +2940,6 @@ fn sidebar_file_operations_create_rename_delete_and_context_menu() {
     let _ = app.execute_ipc(
         &editor_platform::ipc::IpcCommand::Action("sidebar-rename".into()),
         &mut raster,
-        &mut clip,
         &mut host,
     );
     assert!(app.sidebar.is_prompt_open());
@@ -3156,7 +2961,6 @@ fn sidebar_file_operations_create_rename_delete_and_context_menu() {
                 text: Some(ch.to_string()),
             },
             &mut raster,
-            &mut clip,
             &mut host,
         );
     }
@@ -3167,7 +2971,6 @@ fn sidebar_file_operations_create_rename_delete_and_context_menu() {
             text: None,
         },
         &mut raster,
-        &mut clip,
         &mut host,
     );
     assert!(fs.stat(Path::new("/proj/notes.md")).is_err());
@@ -3178,7 +2981,6 @@ fn sidebar_file_operations_create_rename_delete_and_context_menu() {
     let _ = app.execute_ipc(
         &editor_platform::ipc::IpcCommand::Action("sidebar-new-folder".into()),
         &mut raster,
-        &mut clip,
         &mut host,
     );
     for ch in "docs".chars() {
@@ -3189,7 +2991,6 @@ fn sidebar_file_operations_create_rename_delete_and_context_menu() {
                 text: Some(ch.to_string()),
             },
             &mut raster,
-            &mut clip,
             &mut host,
         );
     }
@@ -3200,7 +3001,6 @@ fn sidebar_file_operations_create_rename_delete_and_context_menu() {
             text: None,
         },
         &mut raster,
-        &mut clip,
         &mut host,
     );
     assert!(fs.stat(Path::new("/proj/docs")).map(|s| s.is_dir).unwrap_or(false));
@@ -3217,13 +3017,12 @@ fn sidebar_file_operations_create_rename_delete_and_context_menu() {
             mods: Modifiers::NONE,
         },
         &mut raster,
-        &mut clip,
         &mut host,
     );
     assert!(app.context_menu.is_open());
     app.render(&mut raster);
     // Click "Reveal in Finder" (first item after separator).
-    let expected_reveal = editor_platform::PlatformHost::reveal_in_file_manager_label(&host);
+    let expected_reveal = app.conventions().reveal_label;
     let reveal_id = app
         .context_menu
         .entries()
@@ -3247,11 +3046,10 @@ fn sidebar_file_operations_create_rename_delete_and_context_menu() {
             mods: Modifiers::NONE,
         },
         &mut raster,
-        &mut clip,
         &mut host,
     );
     assert!(!app.context_menu.is_open());
-    assert_eq!(host.last_revealed_path.as_deref(), Some(Path::new("/proj/main.rs")));
+    assert_eq!(services.log().revealed.last().map(PathBuf::as_path), Some(Path::new("/proj/main.rs")));
 
     // Right-click again and click "Copy Path".
     app.handle_event(
@@ -3263,7 +3061,6 @@ fn sidebar_file_operations_create_rename_delete_and_context_menu() {
             mods: Modifiers::NONE,
         },
         &mut raster,
-        &mut clip,
         &mut host,
     );
     assert!(app.context_menu.is_open());
@@ -3289,11 +3086,10 @@ fn sidebar_file_operations_create_rename_delete_and_context_menu() {
             mods: Modifiers::NONE,
         },
         &mut raster,
-        &mut clip,
         &mut host,
     );
     assert!(!app.context_menu.is_open());
-    assert_eq!(clip.get_text().as_deref(), Some("/proj/main.rs"));
+    assert_eq!(host.clipboard_get().as_deref(), Some("/proj/main.rs"));
 
     // Right-click again and click "Copy Relative Path".
     app.handle_event(
@@ -3305,7 +3101,6 @@ fn sidebar_file_operations_create_rename_delete_and_context_menu() {
             mods: Modifiers::NONE,
         },
         &mut raster,
-        &mut clip,
         &mut host,
     );
     app.render(&mut raster);
@@ -3332,12 +3127,11 @@ fn sidebar_file_operations_create_rename_delete_and_context_menu() {
             mods: Modifiers::NONE,
         },
         &mut raster,
-        &mut clip,
         &mut host,
     );
-    assert_eq!(clip.get_text().as_deref(), Some("main.rs"));
+    assert_eq!(host.clipboard_get().as_deref(), Some("main.rs"));
 
-    // Right-click again; MouseUp, Tick, and MouseMove hover must keep it open cleanly.
+    // Right-click again; MouseUp, Wake, and MouseMove hover must keep it open cleanly.
     app.handle_event(
         InputEvent::MouseDown {
             x_px: 80.0,
@@ -3347,7 +3141,6 @@ fn sidebar_file_operations_create_rename_delete_and_context_menu() {
             mods: Modifiers::NONE,
         },
         &mut raster,
-        &mut clip,
         &mut host,
     );
     assert!(app.context_menu.is_open());
@@ -3360,15 +3153,10 @@ fn sidebar_file_operations_create_rename_delete_and_context_menu() {
             mods: Modifiers::NONE,
         },
         &mut raster,
-        &mut clip,
         &mut host,
     );
-    app.handle_event(
-        InputEvent::Tick { now_ms: 10_000 },
-        &mut raster,
-        &mut clip,
-        &mut host,
-    );
+    host.now_ms = 10_000;
+    app.handle_event(InputEvent::Wake, &mut raster, &mut host);
     app.handle_event(
         InputEvent::MouseMove {
             x_px: 120.0,
@@ -3376,12 +3164,11 @@ fn sidebar_file_operations_create_rename_delete_and_context_menu() {
             mods: Modifiers::NONE,
         },
         &mut raster,
-        &mut clip,
         &mut host,
     );
     assert!(
         app.context_menu.is_open(),
-        "context menu must survive MouseUp, Tick, and MouseMove hover"
+        "context menu must survive MouseUp, Wake, and MouseMove hover"
     );
     app.handle_event(
         InputEvent::KeyDown {
@@ -3390,7 +3177,6 @@ fn sidebar_file_operations_create_rename_delete_and_context_menu() {
             text: None,
         },
         &mut raster,
-        &mut clip,
         &mut host,
     );
     assert!(!app.context_menu.is_open());
@@ -3399,7 +3185,6 @@ fn sidebar_file_operations_create_rename_delete_and_context_menu() {
     let _ = app.execute_ipc(
         &editor_platform::ipc::IpcCommand::Action("sidebar-delete".into()),
         &mut raster,
-        &mut clip,
         &mut host,
     );
     assert!(app.confirm_modal.visible);
@@ -3412,7 +3197,6 @@ fn sidebar_file_operations_create_rename_delete_and_context_menu() {
             text: None,
         },
         &mut raster,
-        &mut clip,
         &mut host,
     );
     assert!(!app.confirm_modal.visible);
@@ -3432,7 +3216,6 @@ fn multi_cursor_cmd_d_alt_click_atomic_edit_paste_and_undo() {
 
     let mut app = EditorApp::new(fs, 1400, 900, 2.0);
     let mut raster = BuiltinBitmapRasterizer;
-    let mut clip = MemoryClipboard::new();
     let mut host = HeadlessHost::new();
 
     app.open_file(Path::new("/proj/mc.rs"), &mut host).unwrap();
@@ -3444,7 +3227,6 @@ fn multi_cursor_cmd_d_alt_click_atomic_edit_paste_and_undo() {
         app.handle_event(
             InputEvent::Command(AppCommand::SelectNextOccurrence),
             &mut raster,
-            &mut clip,
             &mut host,
         );
     }
@@ -3460,7 +3242,6 @@ fn multi_cursor_cmd_d_alt_click_atomic_edit_paste_and_undo() {
                 text: Some(ch.to_string()),
             },
             &mut raster,
-            &mut clip,
             &mut host,
         );
     }
@@ -3473,11 +3254,10 @@ fn multi_cursor_cmd_d_alt_click_atomic_edit_paste_and_undo() {
     assert_eq!(read_all(&mut app), "let baz = 1;\nlet bar = baz + baz;\n");
 
     // 3. Multi-cursor line-distributed paste: 3 clipboard lines -> 1 per cursor!
-    clip.set_text("a\nb\nc");
+    host.clipboard_set("a\nb\nc");
     app.handle_event(
         InputEvent::Command(AppCommand::Paste),
         &mut raster,
-        &mut clip,
         &mut host,
     );
     assert_eq!(read_all(&mut app), "let baza = 1;\nlet bar = bazb + bazc;\n");
@@ -3486,7 +3266,6 @@ fn multi_cursor_cmd_d_alt_click_atomic_edit_paste_and_undo() {
     app.handle_event(
         InputEvent::Command(AppCommand::Undo),
         &mut raster,
-        &mut clip,
         &mut host,
     );
     assert_eq!(read_all(&mut app), "let baz = 1;\nlet bar = baz + baz;\n");
@@ -3509,7 +3288,6 @@ fn multi_cursor_cmd_d_alt_click_atomic_edit_paste_and_undo() {
             text: Some("\u{F701}".into()),
         },
         &mut raster,
-        &mut clip,
         &mut host,
     );
     assert_eq!(read_all(&mut app2), "aaaa\nbbbb\ncccc\ndddd\n");
@@ -3525,7 +3303,6 @@ fn multi_cursor_cmd_d_alt_click_atomic_edit_paste_and_undo() {
                 text: Some("\u{F700}".into()),
             },
             &mut raster,
-            &mut clip,
             &mut host,
         );
     }
@@ -3546,7 +3323,6 @@ fn multi_cursor_cmd_d_alt_click_atomic_edit_paste_and_undo() {
             mods: alt,
         },
         &mut raster,
-        &mut clip,
         &mut host,
     );
     assert_eq!(app.extra_cursors.len(), 1);
@@ -3557,7 +3333,6 @@ fn multi_cursor_cmd_d_alt_click_atomic_edit_paste_and_undo() {
             text: None,
         },
         &mut raster,
-        &mut clip,
         &mut host,
     );
     assert!(app.extra_cursors.is_empty());
@@ -3575,12 +3350,17 @@ fn live_fs_watcher_reloads_clean_buffers_preserves_dirty_and_stays_lazy() {
 
     let mut app = EditorApp::new(fs.clone(), 1400, 900, 2.0);
     let mut raster = BuiltinBitmapRasterizer;
-    let mut clip = MemoryClipboard::new();
     let mut host = HeadlessHost::new();
 
-    // 1. Opening a folder registers it with the OS watcher via `PlatformHost::watch_directory`.
+    // 1. Opening a folder registers it with the OS watcher via `PlatformHost::watch`.
     app.open_folder(Path::new("/ws"), &mut host);
-    assert_eq!(host.watched_dir.as_deref(), Some(Path::new("/ws")));
+    assert_eq!(host.watched, vec![PathBuf::from("/ws")]);
+
+    // Hidden: nothing is watched. Shown again: watched again, and changes are reconciled.
+    app.handle_event(InputEvent::WindowVisible(false), &mut raster, &mut host);
+    assert!(host.watched.is_empty());
+    app.handle_event(InputEvent::WindowVisible(true), &mut raster, &mut host);
+    assert_eq!(host.watched, vec![PathBuf::from("/ws")]);
 
     // Open clean.rs, then modify it externally (simulating an agent CLI edit or git checkout)
     // and deliver a coalesced `InputEvent::FsChanged`.
@@ -3594,7 +3374,6 @@ fn live_fs_watcher_reloads_clean_buffers_preserves_dirty_and_stays_lazy() {
             PathBuf::from("/ws/created_by_agent.rs"),
         ]),
         &mut raster,
-        &mut clip,
         &mut host,
     );
     assert_eq!(app.doc.line_content(0).unwrap(), "fn v2_from_agent() {}");
@@ -3620,7 +3399,6 @@ fn live_fs_watcher_reloads_clean_buffers_preserves_dirty_and_stays_lazy() {
             text: Some("// local unsaved\n".into()),
         },
         &mut raster,
-        &mut clip,
         &mut host,
     );
     assert!(app.doc.is_dirty());
@@ -3628,7 +3406,6 @@ fn live_fs_watcher_reloads_clean_buffers_preserves_dirty_and_stays_lazy() {
     app.handle_event(
         InputEvent::FsChanged(vec![PathBuf::from("/ws/dirty.rs")]),
         &mut raster,
-        &mut clip,
         &mut host,
     );
     assert_eq!(app.doc.line_content(0).unwrap(), "// local unsaved");
@@ -3651,7 +3428,6 @@ fn sidebar_drag_drop_move_large_folder_guard_scoped_undo_and_toast() {
 
     let mut app = EditorApp::new(fs.clone(), 1400, 900, 2.0);
     let mut raster = BuiltinBitmapRasterizer;
-    let mut clip = MemoryClipboard::new();
     let mut host = HeadlessHost::new();
 
     app.open_folder(Path::new("/proj"), &mut host);
@@ -3666,7 +3442,6 @@ fn sidebar_drag_drop_move_large_folder_guard_scoped_undo_and_toast() {
             text: Some("// edited\n".into()),
         },
         &mut raster,
-        &mut clip,
         &mut host,
     );
     assert_eq!(app.doc.line_content(0).unwrap(), "// edited");
@@ -3697,7 +3472,6 @@ fn sidebar_drag_drop_move_large_folder_guard_scoped_undo_and_toast() {
             mods: Modifiers::NONE,
         },
         &mut raster,
-        &mut clip,
         &mut host,
     );
     app.handle_event(
@@ -3707,7 +3481,6 @@ fn sidebar_drag_drop_move_large_folder_guard_scoped_undo_and_toast() {
             mods: Modifiers::NONE,
         },
         &mut raster,
-        &mut clip,
         &mut host,
     );
     assert!(app.is_dragging());
@@ -3719,7 +3492,6 @@ fn sidebar_drag_drop_move_large_folder_guard_scoped_undo_and_toast() {
             mods: Modifiers::NONE,
         },
         &mut raster,
-        &mut clip,
         &mut host,
     );
     assert!(fs.stat(Path::new("/proj/alpha.rs")).is_err());
@@ -3739,7 +3511,6 @@ fn sidebar_drag_drop_move_large_folder_guard_scoped_undo_and_toast() {
     app.handle_event(
         InputEvent::Command(AppCommand::Undo),
         &mut raster,
-        &mut clip,
         &mut host,
     );
     assert_eq!(app.doc.line_content(0).unwrap(), "fn alpha() {}");
@@ -3753,7 +3524,6 @@ fn sidebar_drag_drop_move_large_folder_guard_scoped_undo_and_toast() {
     app.handle_event(
         InputEvent::Command(AppCommand::Undo),
         &mut raster,
-        &mut clip,
         &mut host,
     );
     assert!(fs.stat(Path::new("/proj/alpha.rs")).is_ok());
@@ -3764,7 +3534,6 @@ fn sidebar_drag_drop_move_large_folder_guard_scoped_undo_and_toast() {
     app.handle_event(
         InputEvent::Command(AppCommand::Redo),
         &mut raster,
-        &mut clip,
         &mut host,
     );
     assert!(fs.stat(Path::new("/proj/sub/alpha.rs")).is_ok());
@@ -3785,7 +3554,6 @@ fn sidebar_drag_drop_move_large_folder_guard_scoped_undo_and_toast() {
             mods: Modifiers::NONE,
         },
         &mut raster,
-        &mut clip,
         &mut host,
     );
     assert!(fs.stat(Path::new("/proj/alpha.rs")).is_ok());
@@ -3795,7 +3563,6 @@ fn sidebar_drag_drop_move_large_folder_guard_scoped_undo_and_toast() {
     let _ = app.execute_ipc(
         &editor_platform::ipc::IpcCommand::Action("sidebar-move:/proj/big_dir|/proj/dest".into()),
         &mut raster,
-        &mut clip,
         &mut host,
     );
     assert!(app.confirm_modal.visible && app.confirm_modal.is_move_confirm);
@@ -3808,7 +3575,6 @@ fn sidebar_drag_drop_move_large_folder_guard_scoped_undo_and_toast() {
             text: None,
         },
         &mut raster,
-        &mut clip,
         &mut host,
     );
     assert!(!app.confirm_modal.visible);
@@ -3828,7 +3594,6 @@ fn sidebar_single_click_keeps_focus_for_arrow_navigation_while_enter_or_double_c
 
     let mut app = EditorApp::new(fs, 1400, 900, 2.0);
     let mut raster = BuiltinBitmapRasterizer;
-    let mut clip = MemoryClipboard::new();
     let mut host = HeadlessHost::new();
 
     app.open_folder(Path::new("/proj"), &mut host);
@@ -3845,7 +3610,6 @@ fn sidebar_single_click_keeps_focus_for_arrow_navigation_while_enter_or_double_c
             mods: Modifiers::NONE,
         },
         &mut raster,
-        &mut clip,
         &mut host,
     );
     app.handle_event(
@@ -3856,7 +3620,6 @@ fn sidebar_single_click_keeps_focus_for_arrow_navigation_while_enter_or_double_c
             mods: Modifiers::NONE,
         },
         &mut raster,
-        &mut clip,
         &mut host,
     );
     assert_eq!(app.doc.path(), Some(Path::new("/proj/a.rs")));
@@ -3870,7 +3633,6 @@ fn sidebar_single_click_keeps_focus_for_arrow_navigation_while_enter_or_double_c
             text: None,
         },
         &mut raster,
-        &mut clip,
         &mut host,
     );
     assert_eq!(app.sidebar.selected(), Some(Path::new("/proj/b.rs")));
@@ -3885,7 +3647,6 @@ fn sidebar_single_click_keeps_focus_for_arrow_navigation_while_enter_or_double_c
             text: None,
         },
         &mut raster,
-        &mut clip,
         &mut host,
     );
     assert_eq!(app.doc.path(), Some(Path::new("/proj/b.rs")));
@@ -3899,7 +3660,6 @@ fn sidebar_single_click_keeps_focus_for_arrow_navigation_while_enter_or_double_c
             text: None,
         },
         &mut raster,
-        &mut clip,
         &mut host,
     );
     assert_eq!(app.doc.path(), Some(Path::new("/proj/b.rs")));
@@ -3911,7 +3671,6 @@ fn sidebar_single_click_keeps_focus_for_arrow_navigation_while_enter_or_double_c
             text: None,
         },
         &mut raster,
-        &mut clip,
         &mut host,
     );
     assert_eq!(app.doc.byte_to_line_col(app.caret).0, 1);
@@ -3921,7 +3680,6 @@ fn sidebar_single_click_keeps_focus_for_arrow_navigation_while_enter_or_double_c
     app.handle_event(
         InputEvent::Command(editor_platform::AppCommand::FocusSidebar),
         &mut raster,
-        &mut clip,
         &mut host,
     );
     assert!(app.sidebar.is_focused());
@@ -3932,7 +3690,6 @@ fn sidebar_single_click_keeps_focus_for_arrow_navigation_while_enter_or_double_c
             text: None,
         },
         &mut raster,
-        &mut clip,
         &mut host,
     );
     assert_eq!(app.sidebar.selected(), Some(Path::new("/proj/a.rs")));
@@ -3943,7 +3700,6 @@ fn sidebar_single_click_keeps_focus_for_arrow_navigation_while_enter_or_double_c
             text: Some(" ".to_string()),
         },
         &mut raster,
-        &mut clip,
         &mut host,
     );
     assert_eq!(app.doc.path(), Some(Path::new("/proj/a.rs")));
@@ -3957,19 +3713,11 @@ fn sidebar_single_click_keeps_focus_for_arrow_navigation_while_enter_or_double_c
             text: None,
         },
         &mut raster,
-        &mut clip,
         &mut host,
     );
     assert!(!app.confirm_modal.visible);
     let mut primary = Modifiers::NONE;
-    #[cfg(target_os = "macos")]
-    {
-        primary.meta = true;
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        primary.ctrl = true;
-    }
+    primary.meta = true; // ⌘ under the default (Mac) conventions
     app.handle_event(
         InputEvent::KeyDown {
             key: Key::Backspace,
@@ -3977,7 +3725,6 @@ fn sidebar_single_click_keeps_focus_for_arrow_navigation_while_enter_or_double_c
             text: None,
         },
         &mut raster,
-        &mut clip,
         &mut host,
     );
     assert!(app.confirm_modal.visible);
@@ -3988,7 +3735,6 @@ fn sidebar_single_click_keeps_focus_for_arrow_navigation_while_enter_or_double_c
             text: None,
         },
         &mut raster,
-        &mut clip,
         &mut host,
     );
     assert!(!app.confirm_modal.visible);
@@ -4001,7 +3747,6 @@ fn sidebar_single_click_keeps_focus_for_arrow_navigation_while_enter_or_double_c
             text: None,
         },
         &mut raster,
-        &mut clip,
         &mut host,
     );
     assert!(app.sidebar.is_prompt_open(), "F2 must open in-place rename prompt");
@@ -4012,7 +3757,6 @@ fn sidebar_single_click_keeps_focus_for_arrow_navigation_while_enter_or_double_c
             text: None,
         },
         &mut raster,
-        &mut clip,
         &mut host,
     );
     assert!(!app.sidebar.is_prompt_open());
@@ -4021,7 +3765,6 @@ fn sidebar_single_click_keeps_focus_for_arrow_navigation_while_enter_or_double_c
     app.handle_event(
         InputEvent::Command(editor_platform::AppCommand::NextTab),
         &mut raster,
-        &mut clip,
         &mut host,
     );
     assert!(!app.sidebar.is_focused(), "tab navigation must clear sidebar focus");
@@ -4036,7 +3779,6 @@ fn sidebar_single_click_keeps_focus_for_arrow_navigation_while_enter_or_double_c
             mods: Modifiers::NONE,
         },
         &mut raster,
-        &mut clip,
         &mut host,
     );
     app.handle_event(
@@ -4047,7 +3789,6 @@ fn sidebar_single_click_keeps_focus_for_arrow_navigation_while_enter_or_double_c
             mods: Modifiers::NONE,
         },
         &mut raster,
-        &mut clip,
         &mut host,
     );
     assert_eq!(app.doc.path(), Some(Path::new("/proj/a.rs")));
@@ -4076,7 +3817,6 @@ fn find_bar_whole_word_regex_capture_replace_and_two_pane_picker_preview_resume_
 
     let mut app = EditorApp::new(fs.clone(), 1600, 1000, 2.0);
     let mut raster = BuiltinBitmapRasterizer;
-    let mut clip = MemoryClipboard::new();
     let mut host = HeadlessHost::new();
 
     app.open_folder(Path::new("/proj"), &mut host);
@@ -4085,17 +3825,10 @@ fn find_bar_whole_word_regex_capture_replace_and_two_pane_picker_preview_resume_
 
     let mut primary_alt = Modifiers::NONE;
     primary_alt.alt = true;
-    #[cfg(target_os = "macos")]
-    {
-        primary_alt.meta = true;
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        primary_alt.ctrl = true;
-    }
+    primary_alt.meta = true; // ⌘ under the default (Mac) conventions
 
     // 1. Inline Find/Replace bar: Whole Word (`⌥⌘W`) excludes `foobar` when searching `foo`.
-    app.handle_event(InputEvent::Command(AppCommand::Replace), &mut raster, &mut clip, &mut host);
+    app.handle_event(InputEvent::Command(AppCommand::Replace), &mut raster, &mut host);
     app.find_bar.find_input.set_text("foo");
     app.refresh_search();
     assert_eq!(app.find_bar.match_count, 2);
@@ -4107,7 +3840,6 @@ fn find_bar_whole_word_regex_capture_replace_and_two_pane_picker_preview_resume_
             text: None,
         },
         &mut raster,
-        &mut clip,
         &mut host,
     );
     assert!(app.find_bar.whole_word);
@@ -4121,7 +3853,6 @@ fn find_bar_whole_word_regex_capture_replace_and_two_pane_picker_preview_resume_
             text: None,
         },
         &mut raster,
-        &mut clip,
         &mut host,
     );
     app.handle_event(
@@ -4131,7 +3862,6 @@ fn find_bar_whole_word_regex_capture_replace_and_two_pane_picker_preview_resume_
             text: None,
         },
         &mut raster,
-        &mut clip,
         &mut host,
     );
     assert!(app.find_bar.regex);
@@ -4160,7 +3890,6 @@ fn find_bar_whole_word_regex_capture_replace_and_two_pane_picker_preview_resume_
             mods: Modifiers::NONE,
         },
         &mut raster,
-        &mut clip,
         &mut host,
     );
     let text_after = app.doc.to_string_lossy();
@@ -4175,7 +3904,6 @@ fn find_bar_whole_word_regex_capture_replace_and_two_pane_picker_preview_resume_
             text: None,
         },
         &mut raster,
-        &mut clip,
         &mut host,
     );
     assert!(!app.find_bar.visible);
@@ -4187,7 +3915,6 @@ fn find_bar_whole_word_regex_capture_replace_and_two_pane_picker_preview_resume_
     app.handle_event(
         InputEvent::Command(AppCommand::ProjectSearch),
         &mut raster,
-        &mut clip,
         &mut host,
     );
     assert_eq!(app.palette.mode, editor_render::PaletteMode::ProjectSearch);
@@ -4200,7 +3927,6 @@ fn find_bar_whole_word_regex_capture_replace_and_two_pane_picker_preview_resume_
             text: None,
         },
         &mut raster,
-        &mut clip,
         &mut host,
     );
     assert!(app.palette.regex);
@@ -4212,7 +3938,6 @@ fn find_bar_whole_word_regex_capture_replace_and_two_pane_picker_preview_resume_
                 text: Some(ch.to_string()),
             },
             &mut raster,
-            &mut clip,
             &mut host,
         );
     }
@@ -4234,7 +3959,6 @@ fn find_bar_whole_word_regex_capture_replace_and_two_pane_picker_preview_resume_
             text: None,
         },
         &mut raster,
-        &mut clip,
         &mut host,
     );
     let (_, _, p0_scroll_after) = app.palette.preview_info().expect("preview loaded");
@@ -4249,7 +3973,6 @@ fn find_bar_whole_word_regex_capture_replace_and_two_pane_picker_preview_resume_
             text: None,
         },
         &mut raster,
-        &mut clip,
         &mut host,
     );
     assert_eq!(app.palette.selected, 1);
@@ -4265,7 +3988,6 @@ fn find_bar_whole_word_regex_capture_replace_and_two_pane_picker_preview_resume_
             text: None,
         },
         &mut raster,
-        &mut clip,
         &mut host,
     );
     assert!(!app.palette.is_open());
@@ -4274,7 +3996,6 @@ fn find_bar_whole_word_regex_capture_replace_and_two_pane_picker_preview_resume_
     app.handle_event(
         InputEvent::Command(AppCommand::ProjectSearch),
         &mut raster,
-        &mut clip,
         &mut host,
     );
     assert_eq!(app.palette.input.text, r"compute_\w+");
@@ -4289,7 +4010,6 @@ fn find_bar_whole_word_regex_capture_replace_and_two_pane_picker_preview_resume_
             text: None,
         },
         &mut raster,
-        &mut clip,
         &mut host,
     );
     assert_eq!(app.palette.selected, 0);
@@ -4300,7 +4020,6 @@ fn find_bar_whole_word_regex_capture_replace_and_two_pane_picker_preview_resume_
             text: None,
         },
         &mut raster,
-        &mut clip,
         &mut host,
     );
     assert!(!app.palette.is_open());
@@ -4313,7 +4032,6 @@ fn find_bar_whole_word_regex_capture_replace_and_two_pane_picker_preview_resume_
     app.handle_event(
         InputEvent::Command(AppCommand::ProjectSearch),
         &mut raster,
-        &mut clip,
         &mut host,
     );
     // Toggle regex off (`⌥⌘R`) and type literal `pub fn foobar` (which only exists in memory!).
@@ -4324,7 +4042,6 @@ fn find_bar_whole_word_regex_capture_replace_and_two_pane_picker_preview_resume_
             text: None,
         },
         &mut raster,
-        &mut clip,
         &mut host,
     );
     app.palette.input.set_text("pub fn foobar");
@@ -4338,13 +4055,11 @@ fn find_bar_whole_word_regex_capture_replace_and_two_pane_picker_preview_resume_
     app.handle_event(
         InputEvent::FsChanged(vec![PathBuf::from("/proj/src/gamma_new.rs")]),
         &mut raster,
-        &mut clip,
         &mut host,
     );
     app.handle_event(
         InputEvent::Command(AppCommand::QuickOpen),
         &mut raster,
-        &mut clip,
         &mut host,
     );
     for ch in "gamma_new".chars() {
@@ -4355,7 +4070,6 @@ fn find_bar_whole_word_regex_capture_replace_and_two_pane_picker_preview_resume_
                 text: Some(ch.to_string()),
             },
             &mut raster,
-            &mut clip,
             &mut host,
         );
     }
@@ -4366,13 +4080,12 @@ fn find_bar_whole_word_regex_capture_replace_and_two_pane_picker_preview_resume_
 
     // 6. Vim mode leader chords: `<Space>ff` (Quick Open), `<Space>fg` & `<Space>/` (Search in Files),
     //    `<Space>fb` (Pinned & Open Files), `<Space>fe` (Focus Sidebar)!
-    app.handle_event(InputEvent::Command(AppCommand::ToggleVimMode), &mut raster, &mut clip, &mut host);
+    app.handle_event(InputEvent::Command(AppCommand::ToggleVimMode), &mut raster, &mut host);
     assert!(app.vim.enabled);
 
     let send_char = |app: &mut EditorApp,
                      ch: char,
                      raster: &mut BuiltinBitmapRasterizer,
-                     clip: &mut MemoryClipboard,
                      host: &mut HeadlessHost| {
         app.handle_event(
             InputEvent::KeyDown {
@@ -4381,13 +4094,11 @@ fn find_bar_whole_word_regex_capture_replace_and_two_pane_picker_preview_resume_
                 text: Some(ch.to_string()),
             },
             raster,
-            clip,
             host,
         );
     };
     let send_esc = |app: &mut EditorApp,
                     raster: &mut BuiltinBitmapRasterizer,
-                    clip: &mut MemoryClipboard,
                     host: &mut HeadlessHost| {
         app.handle_event(
             InputEvent::KeyDown {
@@ -4396,42 +4107,41 @@ fn find_bar_whole_word_regex_capture_replace_and_two_pane_picker_preview_resume_
                 text: None,
             },
             raster,
-            clip,
             host,
         );
     };
 
     // `<Space>ff` -> Quick Open
-    send_char(&mut app, ' ', &mut raster, &mut clip, &mut host);
-    send_char(&mut app, 'f', &mut raster, &mut clip, &mut host);
-    send_char(&mut app, 'f', &mut raster, &mut clip, &mut host);
+    send_char(&mut app, ' ', &mut raster, &mut host);
+    send_char(&mut app, 'f', &mut raster, &mut host);
+    send_char(&mut app, 'f', &mut raster, &mut host);
     assert_eq!(app.palette.mode, editor_render::PaletteMode::QuickOpen);
-    send_esc(&mut app, &mut raster, &mut clip, &mut host);
+    send_esc(&mut app, &mut raster, &mut host);
 
     // `<Space>fg` -> Search in Files
-    send_char(&mut app, ' ', &mut raster, &mut clip, &mut host);
-    send_char(&mut app, 'f', &mut raster, &mut clip, &mut host);
-    send_char(&mut app, 'g', &mut raster, &mut clip, &mut host);
+    send_char(&mut app, ' ', &mut raster, &mut host);
+    send_char(&mut app, 'f', &mut raster, &mut host);
+    send_char(&mut app, 'g', &mut raster, &mut host);
     assert_eq!(app.palette.mode, editor_render::PaletteMode::ProjectSearch);
-    send_esc(&mut app, &mut raster, &mut clip, &mut host);
+    send_esc(&mut app, &mut raster, &mut host);
 
     // `<Space>/` -> Search in Files shorthand
-    send_char(&mut app, ' ', &mut raster, &mut clip, &mut host);
-    send_char(&mut app, '/', &mut raster, &mut clip, &mut host);
+    send_char(&mut app, ' ', &mut raster, &mut host);
+    send_char(&mut app, '/', &mut raster, &mut host);
     assert_eq!(app.palette.mode, editor_render::PaletteMode::ProjectSearch);
-    send_esc(&mut app, &mut raster, &mut clip, &mut host);
+    send_esc(&mut app, &mut raster, &mut host);
 
     // `<Space>fb` -> Pinned & Open Files
-    send_char(&mut app, ' ', &mut raster, &mut clip, &mut host);
-    send_char(&mut app, 'f', &mut raster, &mut clip, &mut host);
-    send_char(&mut app, 'b', &mut raster, &mut clip, &mut host);
+    send_char(&mut app, ' ', &mut raster, &mut host);
+    send_char(&mut app, 'f', &mut raster, &mut host);
+    send_char(&mut app, 'b', &mut raster, &mut host);
     assert!(app.pins_overlay.visible);
-    send_esc(&mut app, &mut raster, &mut clip, &mut host);
+    send_esc(&mut app, &mut raster, &mut host);
 
     // `<Space>fe` -> Focus File Sidebar
-    send_char(&mut app, ' ', &mut raster, &mut clip, &mut host);
-    send_char(&mut app, 'f', &mut raster, &mut clip, &mut host);
-    send_char(&mut app, 'e', &mut raster, &mut clip, &mut host);
+    send_char(&mut app, ' ', &mut raster, &mut host);
+    send_char(&mut app, 'f', &mut raster, &mut host);
+    send_char(&mut app, 'e', &mut raster, &mut host);
     assert!(app.sidebar.is_focused());
 }
 
@@ -4441,9 +4151,7 @@ fn in_app_updater_checks_manifest_opens_modal_and_respects_24h_throttle() {
 
     let fs = Arc::new(MemoryFileSystem::new());
     let mut app = EditorApp::new(fs, 1280, 800, 1.0);
-    app.use_in_app_modal = true;
     let mut raster = BuiltinBitmapRasterizer;
-    let mut clip = MemoryClipboard::new();
     let mut host = HeadlessHost::new();
 
     let hits = Arc::new(AtomicUsize::new(0));
@@ -4467,22 +4175,24 @@ fn in_app_updater_checks_manifest_opens_modal_and_respects_24h_throttle() {
             }
         }
     }"#;
-    host.mock_http_fetcher = Some(Arc::new(move |_url: &str, _max: usize| {
+    let mut fake = FakeServices::default();
+    fake.http = Some(Box::new(move |_url: &str, _max: usize| {
         hits_bg.fetch_add(1, Ordering::SeqCst);
         Ok(manifest_json.as_bytes().to_vec())
     }));
+    fake.update_target = Some(editor_platform::UpdateTarget {
+        app: PathBuf::from("/Applications/Editor.app"),
+        asset_keys: &["macos-universal"],
+    });
+    app.set_services(Some(Arc::new(fake)));
 
     // 1. Passive launch check runs once when never checked before, then throttles for 24h!
     app.maybe_start_auto_update_check(&mut host);
     for tick in 1..=80 {
         std::thread::sleep(std::time::Duration::from_millis(5));
-        app.handle_event(
-            InputEvent::Tick { now_ms: tick * 10 },
-            &mut raster,
-            &mut clip,
-            &mut host,
-        );
-        if hits.load(Ordering::SeqCst) > 0 && host.prefs.contains_key("LastUpdateCheckEpoch") {
+        host.now_ms = tick * 10;
+        app.handle_event(InputEvent::Wake, &mut raster, &mut host);
+        if hits.load(Ordering::SeqCst) > 0 && app.pref("LastUpdateCheckEpoch").is_some() {
             break;
         }
     }
@@ -4500,7 +4210,6 @@ fn in_app_updater_checks_manifest_opens_modal_and_respects_24h_throttle() {
     app.handle_event(
         InputEvent::Command(AppCommand::CheckForUpdates),
         &mut raster,
-        &mut clip,
         &mut host,
     );
     assert!(app.confirm_modal.visible);
@@ -4516,7 +4225,6 @@ fn in_app_updater_checks_manifest_opens_modal_and_respects_24h_throttle() {
             text: None,
         },
         &mut raster,
-        &mut clip,
         &mut host,
     );
     assert!(!app.confirm_modal.visible);
@@ -4525,11 +4233,10 @@ fn in_app_updater_checks_manifest_opens_modal_and_respects_24h_throttle() {
     let _ = app.execute_ipc(
         &editor_platform::ipc::IpcCommand::Action("toggle-auto-updates".to_string()),
         &mut raster,
-        &mut clip,
         &mut host,
     );
     assert!(!app.auto_check_updates);
-    assert_eq!(host.prefs.get("AutoCheckUpdates").map(String::as_str), Some("0"));
+    assert_eq!(app.pref("AutoCheckUpdates"), Some("0"));
 }
 
 #[test]
@@ -4547,7 +4254,6 @@ fn git_awareness_branch_sidebar_dimming_and_live_myers_gutter_diff() {
 
     let mut app = EditorApp::new(fs.clone(), 1280, 800, 1.0);
     let mut raster = BuiltinBitmapRasterizer;
-    let mut clip = MemoryClipboard::new();
     let mut host = HeadlessHost::new();
 
     app.set_sidebar_root(Path::new("/ws"));
@@ -4581,7 +4287,6 @@ fn git_awareness_branch_sidebar_dimming_and_live_myers_gutter_diff() {
             text: Some("9".to_string()),
         },
         &mut raster,
-        &mut clip,
         &mut host,
     );
     assert_eq!(
@@ -4600,7 +4305,6 @@ fn multi_cursor_duplicate_delete_comment_outdent_and_cmd_backspace_are_atomic() 
 
     let mut app = EditorApp::new(fs.clone(), 1280, 800, 1.0);
     let mut raster = BuiltinBitmapRasterizer;
-    let mut clip = MemoryClipboard::new();
     let mut host = HeadlessHost::new();
     app.open_file(Path::new("/mc.rs"), &mut host).unwrap();
 
@@ -4615,7 +4319,6 @@ fn multi_cursor_duplicate_delete_comment_outdent_and_cmd_backspace_are_atomic() 
     app.handle_event(
         InputEvent::Command(AppCommand::ToggleComment),
         &mut raster,
-        &mut clip,
         &mut host,
     );
     assert_eq!(app.doc.to_string_lossy(), "    // alpha\n    // beta\n    gamma\n");
@@ -4624,7 +4327,6 @@ fn multi_cursor_duplicate_delete_comment_outdent_and_cmd_backspace_are_atomic() 
     app.handle_event(
         InputEvent::Command(AppCommand::Undo),
         &mut raster,
-        &mut clip,
         &mut host,
     );
     assert_eq!(app.doc.to_string_lossy(), "    alpha\n    beta\n    gamma\n");
@@ -4643,7 +4345,6 @@ fn multi_cursor_duplicate_delete_comment_outdent_and_cmd_backspace_are_atomic() 
             text: None,
         },
         &mut raster,
-        &mut clip,
         &mut host,
     );
     assert_eq!(app.doc.to_string_lossy(), "alpha\nbeta\n    gamma\n");
@@ -4652,7 +4353,6 @@ fn multi_cursor_duplicate_delete_comment_outdent_and_cmd_backspace_are_atomic() 
     app.handle_event(
         InputEvent::Command(AppCommand::DuplicateLine),
         &mut raster,
-        &mut clip,
         &mut host,
     );
     assert_eq!(
@@ -4664,7 +4364,6 @@ fn multi_cursor_duplicate_delete_comment_outdent_and_cmd_backspace_are_atomic() 
     app.handle_event(
         InputEvent::Command(AppCommand::DeleteLine),
         &mut raster,
-        &mut clip,
         &mut host,
     );
     assert_eq!(app.doc.to_string_lossy(), "alpha\nbeta\n    gamma\n");
@@ -4685,7 +4384,6 @@ fn multi_cursor_duplicate_delete_comment_outdent_and_cmd_backspace_are_atomic() 
             text: None,
         },
         &mut raster,
-        &mut clip,
         &mut host,
     );
     assert_eq!(app.doc.to_string_lossy(), "\n\n    gamma\n");
@@ -4703,9 +4401,7 @@ fn project_search_path_filter_and_confirmed_replace_in_files() {
     fs.add_file("/proj/README.md", b"old_val docs\n".to_vec());
 
     let mut app = EditorApp::new(fs.clone(), 1280, 800, 1.0);
-    app.use_in_app_modal = true;
     let mut raster = BuiltinBitmapRasterizer;
-    let mut clip = MemoryClipboard::new();
     let mut host = HeadlessHost::new();
 
     app.set_sidebar_root(Path::new("/proj"));
@@ -4715,7 +4411,6 @@ fn project_search_path_filter_and_confirmed_replace_in_files() {
     app.handle_event(
         InputEvent::Command(AppCommand::ProjectSearch),
         &mut raster,
-        &mut clip,
         &mut host,
     );
     app.palette.input.set_text("old_val");
@@ -4751,7 +4446,6 @@ fn project_search_path_filter_and_confirmed_replace_in_files() {
             text: None,
         },
         &mut raster,
-        &mut clip,
         &mut host,
     );
     app.handle_event(
@@ -4761,21 +4455,18 @@ fn project_search_path_filter_and_confirmed_replace_in_files() {
             text: None,
         },
         &mut raster,
-        &mut clip,
         &mut host,
     );
     app.handle_event(
         InputEvent::KeyDown {
             key: Key::Enter,
             mods: Modifiers {
-                meta: cfg!(target_os = "macos"),
-                ctrl: !cfg!(target_os = "macos"),
+                meta: true,
                 ..Modifiers::NONE
             },
             text: None,
         },
         &mut raster,
-        &mut clip,
         &mut host,
     );
     assert!(app.confirm_modal.visible);
@@ -4789,7 +4480,6 @@ fn project_search_path_filter_and_confirmed_replace_in_files() {
             text: None,
         },
         &mut raster,
-        &mut clip,
         &mut host,
     );
     assert!(!app.confirm_modal.visible);
@@ -4800,7 +4490,6 @@ fn project_search_path_filter_and_confirmed_replace_in_files() {
     app.handle_event(
         InputEvent::Command(AppCommand::Undo),
         &mut raster,
-        &mut clip,
         &mut host,
     );
     assert_eq!(app.doc.to_string_lossy(), "let old_val = 1;\n");
@@ -4841,7 +4530,6 @@ fn monorepo_subfolder_and_nested_repo_gitignore_isolation() {
 
     let mut app = EditorApp::new(fs.clone(), 1280, 800, 1.0);
     let mut raster = BuiltinBitmapRasterizer;
-    let mut clip = MemoryClipboard::new();
     let mut host = HeadlessHost::new();
 
     // 1. Open monorepo subdirectory `/mono/services/api`.
@@ -4856,7 +4544,6 @@ fn monorepo_subfolder_and_nested_repo_gitignore_isolation() {
     app.handle_event(
         InputEvent::Command(AppCommand::QuickOpen),
         &mut raster,
-        &mut clip,
         &mut host,
     );
     let indexed: Vec<String> = app
@@ -4887,7 +4574,7 @@ fn monorepo_subfolder_and_nested_repo_gitignore_isolation() {
 
 #[test]
 fn nested_repos_and_multi_repo_workspace_track_active_file_branch() {
-    use editor_platform::StdFileSystem;
+    use editor_os::StdFileSystem;
 
     let base = std::env::temp_dir().join(format!("editor_nested_git_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&base);
@@ -4937,27 +4624,25 @@ fn nested_repos_and_multi_repo_workspace_track_active_file_branch() {
     app.open_file(&repo_b.join("b.rs"), &mut host).unwrap();
     assert_eq!(app.git_branch.as_deref(), Some("beta"));
 
-    // 3. Monorepo subfolder watches enclosing `.git` as `watched_extra_dir`, whereas repo root does not.
+    // 3. Monorepo subfolder also watches the enclosing `.git`, whereas the repo root does not.
     let sub_pkg = outer.join("pkg");
     std::fs::create_dir_all(&sub_pkg).unwrap();
     std::fs::write(sub_pkg.join("mod.rs"), "fn m() {}\n").unwrap();
     app.open_folder(&outer, &mut host);
     app.open_file(&outer.join("README.md"), &mut host).unwrap();
-    assert_eq!(host.watched_extra_dir, None);
+    assert_eq!(host.watched.len(), 1, "the repo root already contains .git");
 
     app.open_folder(&sub_pkg, &mut host);
     app.open_file(&sub_pkg.join("mod.rs"), &mut host).unwrap();
     let expected_git_dir = std::fs::canonicalize(outer.join(".git")).unwrap();
-    assert_eq!(host.watched_extra_dir.as_deref(), Some(expected_git_dir.as_path()));
+    assert_eq!(host.watched, vec![sub_pkg.canonicalize().unwrap(), expected_git_dir.clone()]);
 
     // Simulate external `git checkout` writing `.git/HEAD` -> live FsChanged updates branch immediately!
     std::fs::write(outer.join(".git/HEAD"), "ref: refs/heads/release/0.3\n").unwrap();
     let mut raster = BuiltinBitmapRasterizer;
-    let mut clip = MemoryClipboard::new();
     app.handle_event(
         InputEvent::FsChanged(vec![expected_git_dir.join("HEAD")]),
         &mut raster,
-        &mut clip,
         &mut host,
     );
     assert_eq!(app.git_branch.as_deref(), Some("release/0.3"));
@@ -4979,14 +4664,12 @@ fn nested_repos_and_multi_repo_workspace_track_active_file_branch() {
     dapp.handle_event(
         InputEvent::Command(AppCommand::NextGitChange),
         &mut raster,
-        &mut clip,
         &mut host,
     );
     assert_eq!(dapp.doc.byte_to_line_col(dapp.caret).0, 1);
     dapp.handle_event(
         InputEvent::Command(AppCommand::NextGitChange),
         &mut raster,
-        &mut clip,
         &mut host,
     );
     assert_eq!(dapp.doc.byte_to_line_col(dapp.caret).0, 5);
@@ -4994,7 +4677,6 @@ fn nested_repos_and_multi_repo_workspace_track_active_file_branch() {
     dapp.handle_event(
         InputEvent::Command(AppCommand::NextGitChange),
         &mut raster,
-        &mut clip,
         &mut host,
     );
     assert_eq!(dapp.doc.byte_to_line_col(dapp.caret).0, 1);
@@ -5002,7 +4684,6 @@ fn nested_repos_and_multi_repo_workspace_track_active_file_branch() {
     dapp.handle_event(
         InputEvent::Command(AppCommand::PrevGitChange),
         &mut raster,
-        &mut clip,
         &mut host,
     );
     assert_eq!(dapp.doc.byte_to_line_col(dapp.caret).0, 5);
@@ -5022,15 +4703,19 @@ fn split_pane_layout_ratios_and_cursors_persist_across_full_app_restart() {
     fs.add_file("/other/x.rs", b"x0\n".to_vec());
 
     let mut host = HeadlessHost::new();
-    host.prefs.insert("FontSize".to_string(), "15".to_string());
     let mut raster = BuiltinBitmapRasterizer;
-    let mut clip = MemoryClipboard::new();
+    let info = editor_platform::HostInfo {
+        state_dir: Some(PathBuf::from("/state")),
+        ..Default::default()
+    };
+    fs.add_file("/state/prefs", b"editor-prefs 1\nFontSize\t15\n".to_vec());
 
     // 1. Open `/ws`, arrange a 3-pane layout: a.rs (0,0), b.rs (1,0), c.rs (1,1),
     // customize split ratios, position distinct cursors, focus b.rs, and Quit completely.
     {
         let mut app = EditorApp::new(fs.clone(), 1280, 800, 1.0);
-        app.load_preferences(&host);
+        app.set_host_info(info.clone());
+        app.load_preferences();
         app.open_folder(Path::new("/ws"), &mut host);
         app.open_file(Path::new("/ws/a.rs"), &mut host).unwrap();
         let a_off = app.doc.line_byte_range(2).unwrap().0 + 1;
@@ -5055,7 +4740,6 @@ fn split_pane_layout_ratios_and_cursors_persist_across_full_app_restart() {
         app.handle_event(
             InputEvent::Command(AppCommand::Quit),
             &mut raster,
-            &mut clip,
             &mut host,
         );
         assert!(host.quit_requested);
@@ -5065,7 +4749,8 @@ fn split_pane_layout_ratios_and_cursors_persist_across_full_app_restart() {
     {
         host.quit_requested = false;
         let mut app = EditorApp::new(fs.clone(), 1280, 800, 1.0);
-        app.load_preferences(&host);
+        app.set_host_info(info.clone());
+        app.load_preferences();
 
         assert_eq!(app.pane_count(), 3);
         assert_eq!(app.doc.path(), Some(Path::new("/ws/b.rs")));
@@ -5110,7 +4795,8 @@ fn split_pane_layout_ratios_and_cursors_persist_across_full_app_restart() {
     fs.remove_file(Path::new("/ws/c.rs")).unwrap();
     {
         let mut app = EditorApp::new(fs.clone(), 1280, 800, 1.0);
-        app.load_preferences(&host);
+        app.set_host_info(info.clone());
+        app.load_preferences();
         assert_eq!(app.pane_count(), 2);
         assert_eq!(app.arrangement.cols(), 2);
         assert_eq!(app.arrangement.rows_in(0), 1);
@@ -5123,49 +4809,44 @@ fn idle_caret_settles_solid_pauses_timer_respects_notices_and_resumes_on_input()
     let fs = Arc::new(MemoryFileSystem::new());
     let mut app = EditorApp::new(fs, 1000, 700, 1.0);
     let mut raster = BuiltinBitmapRasterizer;
-    let mut clip = MemoryClipboard::new();
     let mut host = HeadlessHost::new();
+    let idle = editor_app::CARET_BLINK_IDLE_MS;
 
-    // 1. Fresh focused app wants the periodic tick timer and blinks on 530 ms intervals.
-    assert!(app.wants_tick_timer());
+    // 1. A fresh focused app asks to be woken for the first blink, and blinks every 530 ms.
+    assert_eq!(app.next_wakeup_ms(), Some(530));
     assert!(app.is_caret_visible());
-    app.handle_event(InputEvent::Tick { now_ms: 1_000 }, &mut raster, &mut clip, &mut host);
-    assert!(!app.is_caret_visible(), "first tick >= 530ms toggles caret off");
-    assert!(app.wants_tick_timer());
+    host.now_ms = 1_000;
+    app.handle_event(InputEvent::Wake, &mut raster, &mut host);
+    assert!(!app.is_caret_visible(), "first wake >= 530 ms toggles the caret off");
+    assert_eq!(app.next_wakeup_ms(), Some(1_530));
 
-    // 2. After CARET_BLINK_IDLE_MS (10_000 ms) without user input, caret settles solidly VISIBLE
-    //    and wants_tick_timer() flips to false so the OS pauses its timer!
-    let settled_ms = 1_000 + editor_app::CARET_BLINK_IDLE_MS;
+    // 2. After CARET_BLINK_IDLE_MS without input the caret settles VISIBLE and no wake is asked.
+    let settled_ms = 1_000 + idle;
     let redraws_before = host.redraw_requests;
-    app.handle_event(InputEvent::Tick { now_ms: settled_ms }, &mut raster, &mut clip, &mut host);
+    host.now_ms = settled_ms;
+    app.handle_event(InputEvent::Wake, &mut raster, &mut host);
     assert!(app.is_caret_visible(), "idle caret must settle visible, never invisible");
     assert_eq!(host.redraw_requests, redraws_before + 1);
-    assert!(!app.wants_tick_timer(), "timer should pause once settled solid with no notice/toast");
+    assert_eq!(app.next_wakeup_ms(), None, "a settled editor never wakes");
 
-    // 3. Subsequent ticks while idle cause zero toggles and zero redraws.
+    // 3. Spurious wakes while idle cause zero toggles and zero redraws.
     let redraws_settled = host.redraw_requests;
-    app.handle_event(
-        InputEvent::Tick { now_ms: settled_ms + 2_000 },
-        &mut raster,
-        &mut clip,
-        &mut host,
-    );
+    host.now_ms = settled_ms + 2_000;
+    app.handle_event(InputEvent::Wake, &mut raster, &mut host);
     assert!(app.is_caret_visible());
     assert_eq!(host.redraw_requests, redraws_settled);
-    assert!(!app.wants_tick_timer());
+    assert_eq!(app.next_wakeup_ms(), None);
 
-    // 4. An active status notice keeps the timer alive until it expires, then pauses again.
+    // 4. A notice asks for exactly one wake at its expiry, then the app is idle again.
     app.set_notice("Saved", false);
-    assert!(app.wants_tick_timer(), "active notice must keep timer running so it can expire");
-    app.handle_event(
-        InputEvent::Tick { now_ms: settled_ms + 10_000 },
-        &mut raster,
-        &mut clip,
-        &mut host,
-    );
-    assert!(!app.wants_tick_timer(), "timer stops again once notice expires");
+    let expiry = app.next_wakeup_ms().expect("an active notice must schedule its expiry");
+    assert!(expiry > settled_ms + 2_000);
+    host.now_ms = expiry;
+    app.handle_event(InputEvent::Wake, &mut raster, &mut host);
+    assert_eq!(app.next_wakeup_ms(), None, "no wake once the notice expired");
 
-    // 5. Any user input resumes blinking and re-enables wants_tick_timer().
+    // 5. Input resumes blinking from the input's own time (not a stale clock).
+    host.now_ms = expiry + 100;
     app.handle_event(
         InputEvent::KeyDown {
             key: Key::Char('a'),
@@ -5173,22 +4854,17 @@ fn idle_caret_settles_solid_pauses_timer_respects_notices_and_resumes_on_input()
             text: Some("a".to_string()),
         },
         &mut raster,
-        &mut clip,
         &mut host,
     );
-    assert!(app.wants_tick_timer());
-    app.handle_event(
-        InputEvent::Tick { now_ms: settled_ms + 10_600 },
-        &mut raster,
-        &mut clip,
-        &mut host,
-    );
+    assert!(app.is_caret_visible());
+    assert_eq!(app.next_wakeup_ms(), Some(expiry + 100 + 530));
+    host.now_ms = expiry + 100 + 530;
+    app.handle_event(InputEvent::Wake, &mut raster, &mut host);
     assert!(!app.is_caret_visible(), "blinking resumes cleanly after input");
-    assert!(app.wants_tick_timer());
 
-    // 6. Unfocusing immediately turns off wants_tick_timer().
-    app.handle_event(InputEvent::FocusChanged(false), &mut raster, &mut clip, &mut host);
-    assert!(!app.wants_tick_timer());
+    // 6. Unfocused: never wakes.
+    app.handle_event(InputEvent::FocusChanged(false), &mut raster, &mut host);
+    assert_eq!(app.next_wakeup_ms(), None);
 }
 
 #[test]
@@ -5209,16 +4885,15 @@ fn hot_exit_persists_untitled_and_modified_files_across_restart_and_cleans_up() 
 
     let state_dir = PathBuf::from("/state");
     let mut host = HeadlessHost::new();
-    host.state_dir = Some(state_dir.clone());
+    let state_info = editor_platform::HostInfo { state_dir: Some(state_dir.clone()), ..Default::default() };
     let mut raster = BuiltinBitmapRasterizer;
-    let mut clip = MemoryClipboard::new();
 
     // 1. Open `/proj`, dirty pre-existing `a.rs` with selection + scroll, create dirty Untitled draft,
     //    split right with dirty `b.rs`, then Quit (`⌘Q`) — must exit silently without modal!
     {
         let mut app = EditorApp::new(fs.clone(), 1280, 800, 1.0);
-        app.use_in_app_modal = true;
-        app.load_preferences(&host);
+        app.set_host_info(state_info.clone());
+        app.load_preferences();
         app.open_folder(Path::new("/proj"), &mut host);
 
         app.open_file(Path::new("/proj/a.rs"), &mut host).unwrap();
@@ -5235,7 +4910,6 @@ fn hot_exit_persists_untitled_and_modified_files_across_restart_and_cleans_up() 
         app.handle_event(
             InputEvent::Command(AppCommand::NewTab),
             &mut raster,
-            &mut clip,
             &mut host,
         );
         app.doc
@@ -5262,7 +4936,6 @@ fn hot_exit_persists_untitled_and_modified_files_across_restart_and_cleans_up() 
         app.handle_event(
             InputEvent::Command(AppCommand::Quit),
             &mut raster,
-            &mut clip,
             &mut host,
         );
         assert!(host.quit_requested, "Hot Exit must quit silently when backups succeed");
@@ -5290,8 +4963,8 @@ fn hot_exit_persists_untitled_and_modified_files_across_restart_and_cleans_up() 
     {
         host.quit_requested = false;
         let mut app = EditorApp::new(fs.clone(), 1280, 800, 1.0);
-        app.use_in_app_modal = true;
-        app.load_preferences(&host);
+        app.set_host_info(state_info.clone());
+        app.load_preferences();
 
         assert_eq!(app.pane_count(), 2);
         assert_eq!(app.doc.path(), Some(Path::new("/proj/b.rs")));
@@ -5328,7 +5001,6 @@ fn hot_exit_persists_untitled_and_modified_files_across_restart_and_cleans_up() 
         app.handle_event(
             InputEvent::Command(AppCommand::Quit),
             &mut raster,
-            &mut clip,
             &mut host,
         );
         assert!(host.quit_requested);
@@ -5351,15 +5023,14 @@ fn hot_exit_persists_untitled_and_modified_files_across_restart_and_cleans_up() 
     {
         host.quit_requested = false;
         let mut app = EditorApp::new(fs.clone(), 1280, 800, 1.0);
-        app.use_in_app_modal = true;
-        app.load_preferences(&host);
+        app.set_host_info(state_info.clone());
+        app.load_preferences();
 
         // Save `a.rs` -> writes disk, marks clean, immediately removes its `.buf`!
         app.open_file(Path::new("/proj/a.rs"), &mut host).unwrap();
         app.handle_event(
             InputEvent::Command(AppCommand::Save),
             &mut raster,
-            &mut clip,
             &mut host,
         );
         assert!(!app.doc.is_dirty());
@@ -5382,7 +5053,6 @@ fn hot_exit_persists_untitled_and_modified_files_across_restart_and_cleans_up() 
         app.handle_event(
             InputEvent::Command(AppCommand::Save),
             &mut raster,
-            &mut clip,
             &mut host,
         );
         assert!(app.confirm_modal.visible);
@@ -5396,7 +5066,6 @@ fn hot_exit_persists_untitled_and_modified_files_across_restart_and_cleans_up() 
                 text: None,
             },
             &mut raster,
-            &mut clip,
             &mut host,
         );
         assert!(!app.confirm_modal.visible);
@@ -5406,7 +5075,6 @@ fn hot_exit_persists_untitled_and_modified_files_across_restart_and_cleans_up() 
         app.handle_event(
             InputEvent::Command(AppCommand::Save),
             &mut raster,
-            &mut clip,
             &mut host,
         );
         assert!(app.confirm_modal.is_save_conflict);
@@ -5417,7 +5085,6 @@ fn hot_exit_persists_untitled_and_modified_files_across_restart_and_cleans_up() 
                 text: None,
             },
             &mut raster,
-            &mut clip,
             &mut host,
         );
         assert!(!app.confirm_modal.visible);
@@ -5440,7 +5107,6 @@ fn hot_exit_persists_untitled_and_modified_files_across_restart_and_cleans_up() 
         app.handle_event(
             InputEvent::Command(AppCommand::CloseTab),
             &mut raster,
-            &mut clip,
             &mut host,
         );
         assert!(app.confirm_modal.visible && !app.confirm_modal.is_save_conflict);
@@ -5453,13 +5119,12 @@ fn hot_exit_persists_untitled_and_modified_files_across_restart_and_cleans_up() 
                 text: None,
             },
             &mut raster,
-            &mut clip,
             &mut host,
         );
         assert!(!app.confirm_modal.visible);
         let remaining_bufs: Vec<_> = fs
             .read_dir(&backup_dir)
-            .unwrap()
+            .unwrap_or_default() // removed once empty
             .into_iter()
             .filter(|e| e.name.ends_with(".buf"))
             .collect();
@@ -5484,13 +5149,13 @@ fn hot_exit_persists_untitled_and_modified_files_across_restart_and_cleans_up() 
         assert!(app.doc.to_string_lossy().starts_with("// folder-isolated edit\n"));
 
         // 5. Undo (`⌘Z`) back to clean on a live edited buffer immediately deletes its `.buf` backup!
-        app.handle_event(InputEvent::Command(AppCommand::Save), &mut raster, &mut clip, &mut host);
+        app.handle_event(InputEvent::Command(AppCommand::Save), &mut raster, &mut host);
         assert!(!app.doc.is_dirty());
         app.doc.edit(0, 0, "// temp edit\n", 5, false).unwrap();
         assert!(app.doc.is_dirty());
-        app.handle_event(InputEvent::FocusChanged(false), &mut raster, &mut clip, &mut host);
+        app.handle_event(InputEvent::FocusChanged(false), &mut raster, &mut host);
         assert!(fs.stat(&backup_dir.join("index.tsv")).is_ok());
-        app.handle_event(InputEvent::Command(AppCommand::Undo), &mut raster, &mut clip, &mut host);
+        app.handle_event(InputEvent::Command(AppCommand::Undo), &mut raster, &mut host);
         assert!(!app.doc.is_dirty());
         let after_undo: Vec<_> = fs
             .read_dir(&backup_dir)
@@ -5505,17 +5170,17 @@ fn hot_exit_persists_untitled_and_modified_files_across_restart_and_cleans_up() 
     //    and closing it with `⌘W` removes `@standalone` so it does not zombie-reopen!
     {
         let mut standalone_host = HeadlessHost::new();
-        standalone_host.state_dir = Some(PathBuf::from("/standalone_state"));
+        let standalone_host_info = editor_platform::HostInfo { state_dir: Some(PathBuf::from("/standalone_state")), ..Default::default() };
         let mut app = EditorApp::new(fs.clone(), 1000, 700, 1.0);
-        app.use_in_app_modal = true;
-        app.load_preferences(&standalone_host);
+        app.set_host_info(standalone_host_info.clone());
+        app.load_preferences();
         assert!(app.sidebar.root().is_none());
         app.doc.edit(0, 0, "standalone scratchpad note\n", 5, false).unwrap();
         app.handle_will_terminate(&mut standalone_host);
 
         let mut app2 = EditorApp::new(fs.clone(), 1000, 700, 1.0);
-        app2.use_in_app_modal = true;
-        app2.load_preferences(&standalone_host);
+        app2.set_host_info(standalone_host_info.clone());
+        app2.load_preferences();
         assert!(app2.doc.path().is_none());
         assert!(app2.doc.is_dirty());
         assert_eq!(app2.doc.to_string_lossy(), "standalone scratchpad note\n");
@@ -5524,7 +5189,6 @@ fn hot_exit_persists_untitled_and_modified_files_across_restart_and_cleans_up() 
         app2.handle_event(
             InputEvent::Command(AppCommand::CloseTab),
             &mut raster,
-            &mut clip,
             &mut standalone_host,
         );
         app2.handle_event(
@@ -5534,13 +5198,13 @@ fn hot_exit_persists_untitled_and_modified_files_across_restart_and_cleans_up() 
                 text: None,
             },
             &mut raster,
-            &mut clip,
             &mut standalone_host,
         );
         app2.handle_will_terminate(&mut standalone_host);
 
         let mut app3 = EditorApp::new(fs.clone(), 1000, 700, 1.0);
-        app3.load_preferences(&standalone_host);
+        app3.set_host_info(standalone_host_info.clone());
+        app3.load_preferences();
         assert!(!app3.doc.is_dirty() && app3.doc.is_empty());
     }
 }
@@ -5563,15 +5227,15 @@ fn open_tab_cursor_selection_and_scroll_persist_across_restart_and_forget_on_clo
     fs.add_file("/ws/other.rs", b"fn other() {}\n".to_vec());
 
     let mut host = HeadlessHost::new();
-    host.state_dir = Some(PathBuf::from("/view_state_root"));
+    let state_info = editor_platform::HostInfo { state_dir: Some(PathBuf::from("/view_state_root")), ..Default::default() };
     let mut raster = BuiltinBitmapRasterizer;
-    let mut clip = MemoryClipboard::new();
 
     // 1. Open `long.rs` (parked) and `other.rs` (active) with exact selection & fractional scroll,
     //    then Quit (`⌘Q`) — both open tabs must keep their exact view across restart!
     {
         let mut app = EditorApp::new(fs.clone(), 1200, 760, 1.0);
-        app.load_preferences(&host);
+        app.set_host_info(state_info.clone());
+        app.load_preferences();
         app.open_folder(Path::new("/ws"), &mut host);
         app.open_file(Path::new("/ws/long.rs"), &mut host).unwrap();
 
@@ -5589,7 +5253,6 @@ fn open_tab_cursor_selection_and_scroll_persist_across_restart_and_forget_on_clo
         app.handle_event(
             InputEvent::Command(AppCommand::Quit),
             &mut raster,
-            &mut clip,
             &mut host,
         );
         assert!(host.quit_requested);
@@ -5599,7 +5262,8 @@ fn open_tab_cursor_selection_and_scroll_persist_across_restart_and_forget_on_clo
     {
         host.quit_requested = false;
         let mut app = EditorApp::new(fs.clone(), 1200, 760, 1.0);
-        app.load_preferences(&host);
+        app.set_host_info(state_info.clone());
+        app.load_preferences();
         assert_eq!(app.doc.path(), Some(Path::new("/ws/other.rs")));
 
         app.open_file(Path::new("/ws/long.rs"), &mut host).unwrap();
@@ -5613,7 +5277,6 @@ fn open_tab_cursor_selection_and_scroll_persist_across_restart_and_forget_on_clo
         app.handle_event(
             InputEvent::Command(AppCommand::CloseTab),
             &mut raster,
-            &mut clip,
             &mut host,
         );
         assert_eq!(app.doc.path(), Some(Path::new("/ws/other.rs")));
@@ -5631,7 +5294,6 @@ fn open_tab_cursor_selection_and_scroll_persist_across_restart_and_forget_on_clo
         app.handle_event(
             InputEvent::Command(AppCommand::Quit),
             &mut raster,
-            &mut clip,
             &mut host,
         );
     }
@@ -5640,7 +5302,8 @@ fn open_tab_cursor_selection_and_scroll_persist_across_restart_and_forget_on_clo
     fs.add_file("/ws/long.rs", "é\n🚀\n".as_bytes().to_vec());
     {
         let mut app = EditorApp::new(fs.clone(), 1200, 760, 1.0);
-        app.load_preferences(&host);
+        app.set_host_info(state_info.clone());
+        app.load_preferences();
         assert_eq!(app.doc.path(), Some(Path::new("/ws/long.rs")));
         let text = app.doc.to_string_lossy();
         assert!(text.is_char_boundary(app.caret as usize));
@@ -5660,16 +5323,15 @@ fn persisted_undo_redo_survives_restart_across_save_drafts_external_changes_and_
 
     let state_dir = PathBuf::from("/undo_state");
     let mut host = HeadlessHost::new();
-    host.state_dir = Some(state_dir.clone());
+    let state_info = editor_platform::HostInfo { state_dir: Some(state_dir.clone()), ..Default::default() };
     let mut raster = BuiltinBitmapRasterizer;
-    let mut clip = MemoryClipboard::new();
 
     // 1. Edit `a.rs` (2 steps) and SAVE (`⌘S`), edit `b.rs` (2 steps, leave dirty),
     //    and create a dirty Untitled draft (2 steps), then Quit (`⌘Q`).
     {
         let mut app = EditorApp::new(fs.clone(), 1200, 760, 1.0);
-        app.use_in_app_modal = true;
-        app.load_preferences(&host);
+        app.set_host_info(state_info.clone());
+        app.load_preferences();
         app.open_folder(Path::new("/uproj"), &mut host);
 
         app.open_file(Path::new("/uproj/a.rs"), &mut host).unwrap();
@@ -5678,7 +5340,6 @@ fn persisted_undo_redo_survives_restart_across_save_drafts_external_changes_and_
         app.handle_event(
             InputEvent::Command(AppCommand::Save),
             &mut raster,
-            &mut clip,
             &mut host,
         );
         assert!(!app.doc.is_dirty(), "a.rs must be saved clean before quit");
@@ -5691,7 +5352,6 @@ fn persisted_undo_redo_survives_restart_across_save_drafts_external_changes_and_
         app.handle_event(
             InputEvent::Command(AppCommand::NewTab),
             &mut raster,
-            &mut clip,
             &mut host,
         );
         app.doc.edit(0, 0, "draft step 1\n", 50, false).unwrap();
@@ -5700,7 +5360,6 @@ fn persisted_undo_redo_survives_restart_across_save_drafts_external_changes_and_
         app.handle_event(
             InputEvent::Command(AppCommand::Quit),
             &mut raster,
-            &mut clip,
             &mut host,
         );
         assert!(host.quit_requested);
@@ -5713,42 +5372,41 @@ fn persisted_undo_redo_survives_restart_across_save_drafts_external_changes_and_
     {
         host.quit_requested = false;
         let mut app = EditorApp::new(fs.clone(), 1200, 760, 1.0);
-        app.use_in_app_modal = true;
-        app.load_preferences(&host);
+        app.set_host_info(state_info.clone());
+        app.load_preferences();
 
         // Active tab is the Untitled draft.
         assert!(app.doc.path().is_none() && app.doc.is_dirty());
         assert_eq!(app.doc.to_string_lossy(), "draft step 2\ndraft step 1\n");
-        app.handle_event(InputEvent::Command(AppCommand::Undo), &mut raster, &mut clip, &mut host);
+        app.handle_event(InputEvent::Command(AppCommand::Undo), &mut raster, &mut host);
         assert_eq!(app.doc.to_string_lossy(), "draft step 1\n");
-        app.handle_event(InputEvent::Command(AppCommand::Redo), &mut raster, &mut clip, &mut host);
+        app.handle_event(InputEvent::Command(AppCommand::Redo), &mut raster, &mut host);
         assert_eq!(app.doc.to_string_lossy(), "draft step 2\ndraft step 1\n");
 
         // Saved clean `a.rs`: `⌘Z` undoes past the `⌘S` save, `⇧⌘Z` returns to clean!
         app.open_file(Path::new("/uproj/a.rs"), &mut host).unwrap();
         assert!(!app.doc.is_dirty());
         assert_eq!(app.doc.to_string_lossy(), "// a2\n// a1\nfn a() {}\n");
-        app.handle_event(InputEvent::Command(AppCommand::Undo), &mut raster, &mut clip, &mut host);
+        app.handle_event(InputEvent::Command(AppCommand::Undo), &mut raster, &mut host);
         assert!(app.doc.is_dirty(), "undoing past save must mark file dirty");
         assert_eq!(app.doc.to_string_lossy(), "// a1\nfn a() {}\n");
-        app.handle_event(InputEvent::Command(AppCommand::Redo), &mut raster, &mut clip, &mut host);
+        app.handle_event(InputEvent::Command(AppCommand::Redo), &mut raster, &mut host);
         assert!(!app.doc.is_dirty(), "redoing back to saved rev must mark file clean");
         assert_eq!(app.doc.to_string_lossy(), "// a2\n// a1\nfn a() {}\n");
 
         // Dirty `b.rs`: 2 Undos return to original clean disk content and keep Redo across next restart!
         app.open_file(Path::new("/uproj/b.rs"), &mut host).unwrap();
         assert!(app.doc.is_dirty());
-        app.handle_event(InputEvent::Command(AppCommand::Undo), &mut raster, &mut clip, &mut host);
+        app.handle_event(InputEvent::Command(AppCommand::Undo), &mut raster, &mut host);
         assert!(app.doc.is_dirty());
         assert_eq!(app.doc.to_string_lossy(), "// b1\nfn b() {}\n");
-        app.handle_event(InputEvent::Command(AppCommand::Undo), &mut raster, &mut clip, &mut host);
+        app.handle_event(InputEvent::Command(AppCommand::Undo), &mut raster, &mut host);
         assert!(!app.doc.is_dirty(), "undoing all the way to original must mark b.rs clean");
         assert_eq!(app.doc.to_string_lossy(), "fn b() {}\n");
 
         app.handle_event(
             InputEvent::Command(AppCommand::Quit),
             &mut raster,
-            &mut clip,
             &mut host,
         );
         assert!(host.quit_requested);
@@ -5759,12 +5417,12 @@ fn persisted_undo_redo_survives_restart_across_save_drafts_external_changes_and_
     {
         host.quit_requested = false;
         let mut app = EditorApp::new(fs.clone(), 1200, 760, 1.0);
-        app.use_in_app_modal = true;
-        app.load_preferences(&host);
+        app.set_host_info(state_info.clone());
+        app.load_preferences();
 
         assert_eq!(app.doc.path(), Some(Path::new("/uproj/b.rs")));
         assert!(!app.doc.is_dirty());
-        app.handle_event(InputEvent::Command(AppCommand::Redo), &mut raster, &mut clip, &mut host);
+        app.handle_event(InputEvent::Command(AppCommand::Redo), &mut raster, &mut host);
         assert!(app.doc.is_dirty());
         assert_eq!(app.doc.to_string_lossy(), "// b1\nfn b() {}\n");
 
@@ -5775,7 +5433,6 @@ fn persisted_undo_redo_survives_restart_across_save_drafts_external_changes_and_
         app.handle_event(
             InputEvent::Command(AppCommand::CloseTab),
             &mut raster,
-            &mut clip,
             &mut host,
         );
         assert!(
@@ -5787,8 +5444,8 @@ fn persisted_undo_redo_survives_restart_across_save_drafts_external_changes_and_
 
         // Re-edit `a.rs` (save clean) and keep `b.rs` dirty, then Quit to test external edits!
         app.doc.edit(0, 0, "// fresh\n", 70, false).unwrap();
-        app.handle_event(InputEvent::Command(AppCommand::Save), &mut raster, &mut clip, &mut host);
-        app.handle_event(InputEvent::Command(AppCommand::Quit), &mut raster, &mut clip, &mut host);
+        app.handle_event(InputEvent::Command(AppCommand::Save), &mut raster, &mut host);
+        app.handle_event(InputEvent::Command(AppCommand::Quit), &mut raster, &mut host);
     }
 
     // 4. External disk changes while closed:
@@ -5800,8 +5457,8 @@ fn persisted_undo_redo_survives_restart_across_save_drafts_external_changes_and_
     {
         host.quit_requested = false;
         let mut app = EditorApp::new(fs.clone(), 1200, 760, 1.0);
-        app.use_in_app_modal = true;
-        app.load_preferences(&host);
+        app.set_host_info(state_info.clone());
+        app.load_preferences();
 
         app.open_file(Path::new("/uproj/a.rs"), &mut host).unwrap();
         assert_eq!(app.doc.to_string_lossy(), "// external git pull on a\n");
@@ -5813,7 +5470,7 @@ fn persisted_undo_redo_survives_restart_across_save_drafts_external_changes_and_
         app.open_file(Path::new("/uproj/b.rs"), &mut host).unwrap();
         assert!(app.doc.is_dirty());
         assert_eq!(app.doc.to_string_lossy(), "// b1\nfn b() {}\n");
-        app.handle_event(InputEvent::Command(AppCommand::Undo), &mut raster, &mut clip, &mut host);
+        app.handle_event(InputEvent::Command(AppCommand::Undo), &mut raster, &mut host);
         assert_eq!(app.doc.to_string_lossy(), "fn b() {}\n");
         assert!(
             app.doc.is_dirty(),
@@ -5838,12 +5495,12 @@ fn external_agent_edit_preserves_utf8_cursor_scroll_language_syncs_splits_and_cl
 
     let state_dir = PathBuf::from("/ext_state");
     let mut host = HeadlessHost::new();
-    host.state_dir = Some(state_dir.clone());
+    let state_info = editor_platform::HostInfo { state_dir: Some(state_dir.clone()), ..Default::default() };
     let mut raster = BuiltinBitmapRasterizer;
-    let mut clip = MemoryClipboard::new();
 
     let mut app = EditorApp::new(fs.clone(), 1200, 760, 1.0);
-    app.load_preferences(&host);
+    app.set_host_info(state_info.clone());
+    app.load_preferences();
     app.open_folder(Path::new("/ext"), &mut host);
 
     // 1. Open parked.rs (parked), nested.rs (right split), and notes.txt (active left pane).
@@ -5852,7 +5509,7 @@ fn external_agent_edit_preserves_utf8_cursor_scroll_language_syncs_splits_and_cl
     // Apply custom Language override (JSON on `.txt`), make a saved edit so `.undo` exists on disk!
     app.set_active_language("json", &mut host).unwrap();
     app.doc.edit(0, 0, "// edit\n", 1, false).unwrap();
-    app.handle_event(InputEvent::Command(AppCommand::Save), &mut raster, &mut clip, &mut host);
+    app.handle_event(InputEvent::Command(AppCommand::Save), &mut raster, &mut host);
     let notes_undo_key = editor_app::UndoStore::key_for_path(Path::new("/ext/notes.txt"));
     assert!(fs.stat(&editor_app::UndoStore::undo_dir(&state_dir).join(&notes_undo_key)).is_ok());
 
@@ -5876,7 +5533,6 @@ fn external_agent_edit_preserves_utf8_cursor_scroll_language_syncs_splits_and_cl
     app.handle_event(
         InputEvent::FsChanged(vec![PathBuf::from("/ext")]),
         &mut raster,
-        &mut clip,
         &mut host,
     );
 
@@ -5901,7 +5557,7 @@ fn external_agent_edit_preserves_utf8_cursor_scroll_language_syncs_splits_and_cl
 
     // 3. `FocusChanged(true)` (without FsChanged!) also reloads split panes & parked tabs!
     fs.add_file("/ext/src/nested.rs", b"fn nested_on_focus() {}\n".to_vec());
-    app.handle_event(InputEvent::FocusChanged(true), &mut raster, &mut clip, &mut host);
+    app.handle_event(InputEvent::FocusChanged(true), &mut raster, &mut host);
     assert_eq!(
         app.other_panes[0].doc.to_string_lossy(),
         "fn nested_on_focus() {}\n"
@@ -5912,7 +5568,7 @@ fn external_agent_edit_preserves_utf8_cursor_scroll_language_syncs_splits_and_cl
     app.open_file(Path::new("/ext/parked.rs"), &mut host).unwrap();
     app.split_pane_with(None, &mut host);
     fs.add_file("/ext/parked.rs", b"fn manual_reloaded() {}\n".to_vec());
-    app.handle_event(InputEvent::Command(AppCommand::Reload), &mut raster, &mut clip, &mut host);
+    app.handle_event(InputEvent::Command(AppCommand::Reload), &mut raster, &mut host);
     assert_eq!(app.doc.to_string_lossy(), "fn manual_reloaded() {}\n");
     assert_eq!(app.other_panes[0].doc.to_string_lossy(), "fn manual_reloaded() {}\n");
 }
@@ -5928,10 +5584,14 @@ fn context_menu_on_tabs_pane_headers_sidebar_empty_and_command_palette() {
     fs.add_file("/external/c.rs", b"fn c() {}\n".to_vec());
 
     let mut app = EditorApp::new(fs, 1600, 1000, 2.0);
+    let services = FakeServices::new();
+    app.set_services(Some(services.clone()));
     let mut raster = BuiltinBitmapRasterizer;
-    let mut clip = MemoryClipboard::new();
     let mut host = HeadlessHost::new();
-    host.reveal_label_override = Some("Reveal in File Explorer");
+    app.set_host_info(editor_platform::HostInfo {
+        os: editor_platform::Os::Windows,
+        ..Default::default()
+    });
 
     app.open_folder(Path::new("/proj"), &mut host);
     app.open_file(Path::new("/proj/src/a.rs"), &mut host).unwrap();
@@ -5971,7 +5631,6 @@ fn context_menu_on_tabs_pane_headers_sidebar_empty_and_command_palette() {
     let click_menu_label = |app: &mut EditorApp,
                             target_label: &str,
                             raster: &mut BuiltinBitmapRasterizer,
-                            clip: &mut MemoryClipboard,
                             host: &mut HeadlessHost| {
         app.render(raster);
         let id = app
@@ -5993,7 +5652,6 @@ fn context_menu_on_tabs_pane_headers_sidebar_empty_and_command_palette() {
                 mods: Modifiers::NONE,
             },
             raster,
-            clip,
             host,
         );
     };
@@ -6009,7 +5667,6 @@ fn context_menu_on_tabs_pane_headers_sidebar_empty_and_command_palette() {
             mods: Modifiers::NONE,
         },
         &mut raster,
-        &mut clip,
         &mut host,
     );
     assert!(app.context_menu.is_open());
@@ -6025,8 +5682,8 @@ fn context_menu_on_tabs_pane_headers_sidebar_empty_and_command_palette() {
             "Close",
         ]
     );
-    click_menu_label(&mut app, "Copy Relative Path", &mut raster, &mut clip, &mut host);
-    assert_eq!(clip.get_text().as_deref(), Some("src/a.rs"));
+    click_menu_label(&mut app, "Copy Relative Path", &mut raster, &mut host);
+    assert_eq!(host.clipboard_get().as_deref(), Some("src/a.rs"));
     assert_eq!(app.active_buf_id, buf_b);
 
     // 2. Keyboard navigation (`Down` + `Enter`) activates first item ("Reveal in File Explorer").
@@ -6039,7 +5696,6 @@ fn context_menu_on_tabs_pane_headers_sidebar_empty_and_command_palette() {
             mods: Modifiers::NONE,
         },
         &mut raster,
-        &mut clip,
         &mut host,
     );
     app.handle_event(
@@ -6049,7 +5705,6 @@ fn context_menu_on_tabs_pane_headers_sidebar_empty_and_command_palette() {
             text: None,
         },
         &mut raster,
-        &mut clip,
         &mut host,
     );
     app.handle_event(
@@ -6059,12 +5714,11 @@ fn context_menu_on_tabs_pane_headers_sidebar_empty_and_command_palette() {
             text: None,
         },
         &mut raster,
-        &mut clip,
         &mut host,
     );
     assert!(!app.context_menu.is_open());
     assert_eq!(
-        host.last_revealed_path.as_deref(),
+        services.log().revealed.last().map(PathBuf::as_path),
         Some(Path::new("/proj/src/a.rs"))
     );
 
@@ -6078,10 +5732,9 @@ fn context_menu_on_tabs_pane_headers_sidebar_empty_and_command_palette() {
             mods: Modifiers::NONE,
         },
         &mut raster,
-        &mut clip,
         &mut host,
     );
-    click_menu_label(&mut app, "Pin Tab", &mut raster, &mut clip, &mut host);
+    click_menu_label(&mut app, "Pin Tab", &mut raster, &mut host);
     assert!(app.working_set.is_pinned(buf_a));
     assert_eq!(app.active_buf_id, buf_b);
     app.render(&mut raster);
@@ -6096,11 +5749,10 @@ fn context_menu_on_tabs_pane_headers_sidebar_empty_and_command_palette() {
             mods: Modifiers::NONE,
         },
         &mut raster,
-        &mut clip,
         &mut host,
     );
     assert!(labels_of(&app).iter().any(|l| l == "Unpin Tab"));
-    click_menu_label(&mut app, "Split Right", &mut raster, &mut clip, &mut host);
+    click_menu_label(&mut app, "Split Right", &mut raster, &mut host);
     assert_eq!(app.other_panes.len(), 1);
     assert_eq!(app.active_buf_id, buf_a);
     app.render(&mut raster);
@@ -6117,13 +5769,12 @@ fn context_menu_on_tabs_pane_headers_sidebar_empty_and_command_palette() {
             mods: Modifiers::NONE,
         },
         &mut raster,
-        &mut clip,
         &mut host,
     );
     assert!(app.context_menu.is_open());
     assert_eq!(app.active_buf_id, buf_a);
-    click_menu_label(&mut app, "Copy Path", &mut raster, &mut clip, &mut host);
-    assert_eq!(clip.get_text().as_deref(), Some("/proj/src/b.rs"));
+    click_menu_label(&mut app, "Copy Path", &mut raster, &mut host);
+    assert_eq!(host.clipboard_get().as_deref(), Some("/proj/src/b.rs"));
     assert_eq!(app.active_buf_id, buf_a);
 
     // 5. External file tab (`/external/c.rs`): omits "Copy Relative Path".
@@ -6137,7 +5788,6 @@ fn context_menu_on_tabs_pane_headers_sidebar_empty_and_command_palette() {
             mods: Modifiers::NONE,
         },
         &mut raster,
-        &mut clip,
         &mut host,
     );
     let c_labels = labels_of(&app);
@@ -6151,7 +5801,6 @@ fn context_menu_on_tabs_pane_headers_sidebar_empty_and_command_palette() {
             text: None,
         },
         &mut raster,
-        &mut clip,
         &mut host,
     );
 
@@ -6166,7 +5815,6 @@ fn context_menu_on_tabs_pane_headers_sidebar_empty_and_command_palette() {
             mods: Modifiers::NONE,
         },
         &mut raster,
-        &mut clip,
         &mut host,
     );
     let u_labels = labels_of(&app);
@@ -6182,7 +5830,6 @@ fn context_menu_on_tabs_pane_headers_sidebar_empty_and_command_palette() {
             text: None,
         },
         &mut raster,
-        &mut clip,
         &mut host,
     );
 
@@ -6200,7 +5847,6 @@ fn context_menu_on_tabs_pane_headers_sidebar_empty_and_command_palette() {
             mods: Modifiers::NONE,
         },
         &mut raster,
-        &mut clip,
         &mut host,
     );
     assert!(app.context_menu.is_open());
@@ -6222,10 +5868,9 @@ fn context_menu_on_tabs_pane_headers_sidebar_empty_and_command_palette() {
         &mut app,
         "Reveal in File Explorer",
         &mut raster,
-        &mut clip,
         &mut host,
     );
-    assert_eq!(host.last_revealed_path.as_deref(), Some(Path::new("/proj")));
+    assert_eq!(services.log().revealed.last().map(PathBuf::as_path), Some(Path::new("/proj")));
 
     // 7b. Splitting an INACTIVE dirty split-pane buffer via header context menu preserves unsaved text!
     let pane_b_id = app.other_panes[0].id;
@@ -6243,10 +5888,9 @@ fn context_menu_on_tabs_pane_headers_sidebar_empty_and_command_palette() {
             mods: Modifiers::NONE,
         },
         &mut raster,
-        &mut clip,
         &mut host,
     );
-    click_menu_label(&mut app, "Split Down", &mut raster, &mut clip, &mut host);
+    click_menu_label(&mut app, "Split Down", &mut raster, &mut host);
     assert!(
         app.doc.to_string_lossy().starts_with("// dirty in pane b\n"),
         "splitting an inactive dirty pane must preserve its unsaved in-memory edits"
@@ -6258,7 +5902,6 @@ fn context_menu_on_tabs_pane_headers_sidebar_empty_and_command_palette() {
     app.handle_event(
         InputEvent::Command(AppCommand::CommandPalette),
         &mut raster,
-        &mut clip,
         &mut host,
     );
     let pal_titles: Vec<String> = app.palette.items.iter().map(|i| i.primary.clone()).collect();
@@ -6269,7 +5912,7 @@ fn context_menu_on_tabs_pane_headers_sidebar_empty_and_command_palette() {
 
 #[test]
 fn real_disk_hot_exit_permissions_rename_undo_rekey_and_sibling_pane_save_sync() {
-    use editor_platform::StdFileSystem;
+    use editor_os::StdFileSystem;
     use std::path::PathBuf;
 
     let uniq = format!(
@@ -6290,13 +5933,13 @@ fn real_disk_hot_exit_permissions_rename_undo_rekey_and_sibling_pane_save_sync()
 
     let fs: Arc<dyn editor_platform::FileSystem> = Arc::new(StdFileSystem);
     let mut raster = BuiltinBitmapRasterizer;
-    let mut clip = MemoryClipboard::new();
     let mut host = HeadlessHost::new();
-    host.state_dir = Some(state_dir.clone());
+    let state_info = editor_platform::HostInfo { state_dir: Some(state_dir.clone()), ..Default::default() };
 
     {
         let mut app = EditorApp::new(Arc::clone(&fs), 1200, 800, 2.0);
-        app.load_preferences(&host);
+        app.set_host_info(state_info.clone());
+        app.load_preferences();
         app.open_folder(&proj, &mut host);
         app.open_file(&notes_path, &mut host).unwrap();
 
@@ -6310,7 +5953,6 @@ fn real_disk_hot_exit_permissions_rename_undo_rekey_and_sibling_pane_save_sync()
                 text: Some("{\"k\":1}\n".into()),
             },
             &mut raster,
-            &mut clip,
             &mut host,
         );
         // Split right to view the same file in Pane 2 (clean once we save Pane 1).
@@ -6322,7 +5964,6 @@ fn real_disk_hot_exit_permissions_rename_undo_rekey_and_sibling_pane_save_sync()
         app.handle_event(
             InputEvent::Command(AppCommand::Save),
             &mut raster,
-            &mut clip,
             &mut host,
         );
         assert!(!app.doc.is_dirty());
@@ -6332,19 +5973,14 @@ fn real_disk_hot_exit_permissions_rename_undo_rekey_and_sibling_pane_save_sync()
         );
         app.only_active_pane(&mut host);
 
-        // Verify private 0o700/0o600 permissions on real disk undo dir & file (Unix).
+        // Undo history is private on real disk (owner-only where the OS has permission bits).
         let undo_dir = editor_app::UndoStore::undo_dir(&state_dir);
         let canonical_notes = std::fs::canonicalize(&notes_path).unwrap();
         let old_key = editor_app::UndoStore::key_for_path(&canonical_notes);
         let old_undo_file = undo_dir.join(&old_key);
         assert!(old_undo_file.exists(), "undo file must exist on real disk after save");
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let dir_mode = std::fs::metadata(&undo_dir).unwrap().permissions().mode() & 0o777;
-            let file_mode = std::fs::metadata(&old_undo_file).unwrap().permissions().mode() & 0o777;
-            assert_eq!(dir_mode, 0o700);
-            assert_eq!(file_mode, 0o600);
+        for p in [&undo_dir, &old_undo_file] {
+            assert_ne!(editor_os::fs::is_owner_only(p), Some(false), "{p:?} must be private");
         }
 
         // Rename `notes.txt` -> `renamed.txt` (same extension) via sidebar inline rename!
@@ -6357,7 +5993,6 @@ fn real_disk_hot_exit_permissions_rename_undo_rekey_and_sibling_pane_save_sync()
                 text: Some("renamed".into()),
             },
             &mut raster,
-            &mut clip,
             &mut host,
         );
         app.handle_event(
@@ -6367,7 +6002,6 @@ fn real_disk_hot_exit_permissions_rename_undo_rekey_and_sibling_pane_save_sync()
                 text: None,
             },
             &mut raster,
-            &mut clip,
             &mut host,
         );
         let canonical_renamed = std::fs::canonicalize(&renamed_path).unwrap();
@@ -6389,7 +6023,8 @@ fn real_disk_hot_exit_permissions_rename_undo_rekey_and_sibling_pane_save_sync()
     // Restart: open app and verify persisted undo survives across the rename!
     {
         let mut app2 = EditorApp::new(Arc::clone(&fs), 1200, 800, 2.0);
-        app2.load_preferences(&host);
+        app2.set_host_info(state_info.clone());
+        app2.load_preferences();
         app2.open_folder(&proj, &mut host);
         let canonical_renamed = std::fs::canonicalize(&renamed_path).unwrap();
         assert_eq!(app2.doc.path(), Some(canonical_renamed.as_path()));
@@ -6397,7 +6032,6 @@ fn real_disk_hot_exit_permissions_rename_undo_rekey_and_sibling_pane_save_sync()
         app2.handle_event(
             InputEvent::Command(AppCommand::Undo),
             &mut raster,
-            &mut clip,
             &mut host,
         );
         assert_eq!(app2.doc.to_string_lossy(), "line1\nline2\n");
@@ -6406,7 +6040,6 @@ fn real_disk_hot_exit_permissions_rename_undo_rekey_and_sibling_pane_save_sync()
         app2.handle_event(
             InputEvent::Command(AppCommand::Save),
             &mut raster,
-            &mut clip,
             &mut host,
         );
         app2.request_close_buffer(app2.active_buf_id, &mut host);
@@ -6434,7 +6067,6 @@ fn audit_regressions_crlf_enter_vim_visual_text_objects_and_zero_len_regex() {
     let fs = Arc::new(MemoryFileSystem::new());
     fs.add_file("/crlf.txt", b"hello\r\nworld\r\n".to_vec());
     let mut raster = BuiltinBitmapRasterizer;
-    let mut clip = MemoryClipboard::new();
     let mut host = HeadlessHost::new();
     let mut app = EditorApp::new(fs.clone(), 960, 640, 2.0);
     app.open_file(Path::new("/crlf.txt"), &mut host).unwrap();
@@ -6449,7 +6081,6 @@ fn audit_regressions_crlf_enter_vim_visual_text_objects_and_zero_len_regex() {
             text: None,
         },
         &mut raster,
-        &mut clip,
         &mut host,
     );
     assert_eq!(app.doc.to_string_lossy(), "hello\r\n\r\nworld\r\n");
@@ -6459,14 +6090,12 @@ fn audit_regressions_crlf_enter_vim_visual_text_objects_and_zero_len_regex() {
     let (r_nan, _, _) = app.execute_ipc(
         &IpcCommand::Action("sidebar-width:NaN".to_string()),
         &mut raster,
-        &mut clip,
         &mut host,
     );
     assert!(matches!(r_nan, IpcReply::Error(_)));
     let (r_inf, _, _) = app.execute_ipc(
         &IpcCommand::Action("pane-ratio:cols=inf".to_string()),
         &mut raster,
-        &mut clip,
         &mut host,
     );
     assert!(matches!(r_inf, IpcReply::Error(_)));
@@ -6478,20 +6107,17 @@ fn audit_regressions_crlf_enter_vim_visual_text_objects_and_zero_len_regex() {
     app.handle_event(
         InputEvent::Command(AppCommand::SelectNextOccurrence),
         &mut raster,
-        &mut clip,
         &mut host,
     );
     app.handle_event(
         InputEvent::Command(AppCommand::SelectNextOccurrence),
         &mut raster,
-        &mut clip,
         &mut host,
     );
     assert!(!app.extra_cursors.is_empty());
     app.handle_event(
         InputEvent::Command(AppCommand::NewTab),
         &mut raster,
-        &mut clip,
         &mut host,
     );
     assert!(app.extra_cursors.is_empty());
@@ -6503,7 +6129,6 @@ fn audit_regressions_crlf_enter_vim_visual_text_objects_and_zero_len_regex() {
     app.handle_event(
         InputEvent::Command(AppCommand::Replace),
         &mut raster,
-        &mut clip,
         &mut host,
     );
     app.find_bar.regex = true;
@@ -6522,7 +6147,6 @@ fn audit_regressions_crlf_enter_vim_visual_text_objects_and_zero_len_regex() {
             mods: Modifiers::NONE,
         },
         &mut raster,
-        &mut clip,
         &mut host,
     );
     assert_eq!(app.doc.to_string_lossy(), "> aaa\nbbb\n");
@@ -6535,7 +6159,6 @@ fn audit_regressions_crlf_enter_vim_visual_text_objects_and_zero_len_regex() {
             text: None,
         },
         &mut raster,
-        &mut clip,
         &mut host,
     );
 
@@ -6545,7 +6168,6 @@ fn audit_regressions_crlf_enter_vim_visual_text_objects_and_zero_len_regex() {
     let send_key = |app: &mut EditorApp,
                     c: char,
                     r: &mut BuiltinBitmapRasterizer,
-                    cl: &mut MemoryClipboard,
                     h: &mut HeadlessHost| {
         let mut s = String::new();
         s.push(c);
@@ -6563,7 +6185,6 @@ fn audit_regressions_crlf_enter_vim_visual_text_objects_and_zero_len_regex() {
                 text: Some(s),
             },
             r,
-            cl,
             h,
         );
     };
@@ -6573,7 +6194,7 @@ fn audit_regressions_crlf_enter_vim_visual_text_objects_and_zero_len_regex() {
     app.caret = 0;
     app.anchor = 0;
     for c in ['d', 'i', '('] {
-        send_key(&mut app, c, &mut raster, &mut clip, &mut host);
+        send_key(&mut app, c, &mut raster, &mut host);
     }
     assert_eq!(app.doc.to_string_lossy(), "\n");
 
@@ -6582,17 +6203,17 @@ fn audit_regressions_crlf_enter_vim_visual_text_objects_and_zero_len_regex() {
     app.caret = 4; // inside `café` (at `é` byte offset 4)
     app.anchor = 4;
     for c in ['d', 'i', '('] {
-        send_key(&mut app, c, &mut raster, &mut clip, &mut host);
+        send_key(&mut app, c, &mut raster, &mut host);
     }
     assert_eq!(app.doc.to_string_lossy(), "()");
 
     // 5c. Charwise `p` with multi-byte `"café"` lands caret on a valid UTF-8 boundary.
-    clip.set_text("café");
+    host.clipboard_set("café");
     app.vim.last_yank_linewise = false;
     app.doc = Document::from_str("ab", None);
     app.caret = 0;
     app.anchor = 0;
-    send_key(&mut app, 'p', &mut raster, &mut clip, &mut host);
+    send_key(&mut app, 'p', &mut raster, &mut host);
     assert_eq!(app.doc.to_string_lossy(), "acaféb");
     let text_now = app.doc.to_string_lossy();
     assert!(text_now.is_char_boundary(app.caret as usize));
@@ -6602,7 +6223,7 @@ fn audit_regressions_crlf_enter_vim_visual_text_objects_and_zero_len_regex() {
     app.caret = 4;
     app.anchor = 4;
     for c in ['d', 't', ')'] {
-        send_key(&mut app, c, &mut raster, &mut clip, &mut host);
+        send_key(&mut app, c, &mut raster, &mut host);
     }
     assert_eq!(app.doc.to_string_lossy(), "foo()");
 
@@ -6611,7 +6232,7 @@ fn audit_regressions_crlf_enter_vim_visual_text_objects_and_zero_len_regex() {
     app.caret = 0;
     app.anchor = 0;
     for c in ['V', 'd'] {
-        send_key(&mut app, c, &mut raster, &mut clip, &mut host);
+        send_key(&mut app, c, &mut raster, &mut host);
     }
     assert_eq!(app.doc.to_string_lossy(), "line2\n");
     assert!(app.vim.last_yank_linewise);
@@ -6621,7 +6242,7 @@ fn audit_regressions_crlf_enter_vim_visual_text_objects_and_zero_len_regex() {
     app.caret = 0;
     app.anchor = 0;
     for c in ['c', 'f', 'z'] {
-        send_key(&mut app, c, &mut raster, &mut clip, &mut host);
+        send_key(&mut app, c, &mut raster, &mut host);
     }
     assert_eq!(app.vim.mode, editor_app::VimMode::Normal);
     assert_eq!(app.doc.to_string_lossy(), "hello");
@@ -6638,13 +6259,13 @@ fn audit_pass2_split_pane_data_loss_ipc_save_tab_drag_and_vim_regressions() {
     let fs = Arc::new(MemoryFileSystem::new());
     fs.add_file("/proj/a.txt", b"original\n".to_vec());
     let mut raster = BuiltinBitmapRasterizer;
-    let mut clip = MemoryClipboard::new();
     let mut host = HeadlessHost::new();
     let state_dir = PathBuf::from("/state");
-    host.state_dir = Some(state_dir.clone());
+    let state_info = editor_platform::HostInfo { state_dir: Some(state_dir.clone()), ..Default::default() };
 
     let mut app = EditorApp::new(fs.clone(), 960, 640, 2.0);
-    app.load_preferences(&host);
+    app.set_host_info(state_info.clone());
+    app.load_preferences();
     app.open_folder(Path::new("/proj"), &mut host);
     app.open_file(Path::new("/proj/a.txt"), &mut host).unwrap();
 
@@ -6658,7 +6279,6 @@ fn audit_pass2_split_pane_data_loss_ipc_save_tab_drag_and_vim_regressions() {
             text: Some("EDITED_P2 ".into()),
         },
         &mut raster,
-        &mut clip,
         &mut host,
     );
     assert!(app.doc.is_dirty());
@@ -6675,7 +6295,6 @@ fn audit_pass2_split_pane_data_loss_ipc_save_tab_drag_and_vim_regressions() {
     app.handle_event(
         InputEvent::Command(AppCommand::Save),
         &mut raster,
-        &mut clip,
         &mut host,
     );
     assert!(!app.doc.is_dirty());
@@ -6687,7 +6306,6 @@ fn audit_pass2_split_pane_data_loss_ipc_save_tab_drag_and_vim_regressions() {
             text: Some("CLOSING_DIRTY ".into()),
         },
         &mut raster,
-        &mut clip,
         &mut host,
     );
     assert!(app.doc.is_dirty());
@@ -6701,7 +6319,6 @@ fn audit_pass2_split_pane_data_loss_ipc_save_tab_drag_and_vim_regressions() {
     app.handle_event(
         InputEvent::Command(AppCommand::Save),
         &mut raster,
-        &mut clip,
         &mut host,
     );
     app.split_pane_with(None, &mut host);
@@ -6712,7 +6329,6 @@ fn audit_pass2_split_pane_data_loss_ipc_save_tab_drag_and_vim_regressions() {
             text: Some("QUIT_BACKUP ".into()),
         },
         &mut raster,
-        &mut clip,
         &mut host,
     );
     let clean_pane_id = app.other_panes[0].id;
@@ -6721,7 +6337,8 @@ fn audit_pass2_split_pane_data_loss_ipc_save_tab_drag_and_vim_regressions() {
     app.handle_will_terminate(&mut host);
 
     let mut app_restarted = EditorApp::new(fs.clone(), 960, 640, 2.0);
-    app_restarted.load_preferences(&host);
+    app_restarted.set_host_info(state_info.clone());
+    app_restarted.load_preferences();
     app_restarted.open_folder(Path::new("/proj"), &mut host);
     assert!(
         app_restarted.doc.to_string_lossy().starts_with("QUIT_BACKUP ")
@@ -6737,7 +6354,6 @@ fn audit_pass2_split_pane_data_loss_ipc_save_tab_drag_and_vim_regressions() {
     let (reply, _, _) = app.execute_ipc(
         &IpcCommand::Save { as_path: None },
         &mut raster,
-        &mut clip,
         &mut host,
     );
     assert!(matches!(reply, IpcReply::Json(_)));
@@ -6764,7 +6380,6 @@ fn audit_pass2_split_pane_data_loss_ipc_save_tab_drag_and_vim_regressions() {
     let send_key = |app: &mut EditorApp,
                     c: char,
                     r: &mut BuiltinBitmapRasterizer,
-                    cl: &mut MemoryClipboard,
                     h: &mut HeadlessHost| {
         let mut s = String::new();
         s.push(c);
@@ -6782,7 +6397,6 @@ fn audit_pass2_split_pane_data_loss_ipc_save_tab_drag_and_vim_regressions() {
                 text: Some(s),
             },
             r,
-            cl,
             h,
         );
     };
@@ -6792,7 +6406,7 @@ fn audit_pass2_split_pane_data_loss_ipc_save_tab_drag_and_vim_regressions() {
     app.caret = 0;
     app.anchor = 0;
     for c in ['2', 'd', '3', 'w'] {
-        send_key(&mut app, c, &mut raster, &mut clip, &mut host);
+        send_key(&mut app, c, &mut raster, &mut host);
     }
     assert_eq!(app.doc.to_string_lossy(), " w7 w8\n");
 
@@ -6801,17 +6415,17 @@ fn audit_pass2_split_pane_data_loss_ipc_save_tab_drag_and_vim_regressions() {
     app.caret = 6;
     app.anchor = 6;
     for c in ['d', 'd'] {
-        send_key(&mut app, c, &mut raster, &mut clip, &mut host);
+        send_key(&mut app, c, &mut raster, &mut host);
     }
     assert_eq!(app.doc.to_string_lossy(), "line1");
 
     // 4c. Linewise `p` at EOF without trailing newline preserves blank lines & strips `\r\n`.
-    clip.set_text("added\n\n");
+    host.clipboard_set("added\n\n");
     app.vim.last_yank_linewise = true;
     app.doc = Document::from_str("base", None);
     app.caret = 0;
     app.anchor = 0;
-    send_key(&mut app, 'p', &mut raster, &mut clip, &mut host);
+    send_key(&mut app, 'p', &mut raster, &mut host);
     assert_eq!(app.doc.to_string_lossy(), "base\nadded\n");
 
     // 4d. `Vjj` selects 3 lines (not 4) and `k` shrinks back to 2 lines!
@@ -6819,7 +6433,7 @@ fn audit_pass2_split_pane_data_loss_ipc_save_tab_drag_and_vim_regressions() {
     app.caret = 0;
     app.anchor = 0;
     for c in ['V', 'j', 'j', 'k', 'd'] {
-        send_key(&mut app, c, &mut raster, &mut clip, &mut host);
+        send_key(&mut app, c, &mut raster, &mut host);
     }
     assert_eq!(app.doc.to_string_lossy(), "c\nd\n");
 }
@@ -6835,7 +6449,6 @@ fn audit_pass2_focus_loss_zoom_sync_multicursor_dedent_dirty_empty_and_vim_click
 
     let mut app = EditorApp::new(fs.clone(), 1200, 800, 1.0);
     let mut raster = BuiltinBitmapRasterizer;
-    let mut clip = MemoryClipboard::new();
     let mut host = HeadlessHost::new();
     app.open_folder(Path::new("/proj"), &mut host);
     app.open_file(Path::new("/proj/a.rs"), &mut host).unwrap();
@@ -6845,7 +6458,6 @@ fn audit_pass2_focus_loss_zoom_sync_multicursor_dedent_dirty_empty_and_vim_click
     app.handle_event(
         InputEvent::Command(AppCommand::SplitPaneDown),
         &mut raster,
-        &mut clip,
         &mut host,
     );
     assert_eq!(app.other_panes.len(), 1);
@@ -6853,7 +6465,6 @@ fn audit_pass2_focus_loss_zoom_sync_multicursor_dedent_dirty_empty_and_vim_click
     app.handle_event(
         InputEvent::Command(AppCommand::ZoomIn),
         &mut raster,
-        &mut clip,
         &mut host,
     );
     assert!(app.viewport.font_size_pt > base_font);
@@ -6865,7 +6476,6 @@ fn audit_pass2_focus_loss_zoom_sync_multicursor_dedent_dirty_empty_and_vim_click
     app.handle_event(
         InputEvent::Command(AppCommand::ZoomReset),
         &mut raster,
-        &mut clip,
         &mut host,
     );
     assert_eq!(app.other_panes[0].viewport.font_size_pt, app.viewport.font_size_pt);
@@ -6880,13 +6490,11 @@ fn audit_pass2_focus_loss_zoom_sync_multicursor_dedent_dirty_empty_and_vim_click
             mods: Modifiers::NONE,
         },
         &mut raster,
-        &mut clip,
         &mut host,
     );
     app.handle_event(
         InputEvent::FocusChanged(false),
         &mut raster,
-        &mut clip,
         &mut host,
     );
     // Moving mouse after focus loss must NOT drag-select!
@@ -6899,7 +6507,6 @@ fn audit_pass2_focus_loss_zoom_sync_multicursor_dedent_dirty_empty_and_vim_click
             mods: Modifiers::NONE,
         },
         &mut raster,
-        &mut clip,
         &mut host,
     );
     assert_eq!((app.anchor, app.caret), (anchor_before, caret_before));
@@ -6921,7 +6528,6 @@ fn audit_pass2_focus_loss_zoom_sync_multicursor_dedent_dirty_empty_and_vim_click
             text: None,
         },
         &mut raster,
-        &mut clip,
         &mut host,
     );
     assert!(
@@ -6944,7 +6550,6 @@ fn audit_pass2_focus_loss_zoom_sync_multicursor_dedent_dirty_empty_and_vim_click
             text: None,
         },
         &mut raster,
-        &mut clip,
         &mut host,
     );
     assert_eq!(app.doc.to_string_lossy(), "first\nsecond\n");
@@ -6960,7 +6565,6 @@ fn audit_pass2_focus_loss_zoom_sync_multicursor_dedent_dirty_empty_and_vim_click
     app.handle_event(
         InputEvent::Command(AppCommand::ProjectSearch),
         &mut raster,
-        &mut clip,
         &mut host,
     );
     app.palette.input.set_text("alpha".to_string());
@@ -6981,7 +6585,6 @@ fn audit_pass2_focus_loss_zoom_sync_multicursor_dedent_dirty_empty_and_vim_click
             text: Some("v".into()),
         },
         &mut raster,
-        &mut clip,
         &mut host,
     );
     assert_eq!(app.vim.mode, editor_app::VimMode::Visual);
@@ -6995,7 +6598,6 @@ fn audit_pass2_focus_loss_zoom_sync_multicursor_dedent_dirty_empty_and_vim_click
             mods: Modifiers::NONE,
         },
         &mut raster,
-        &mut clip,
         &mut host,
     );
     assert_eq!(
@@ -7019,7 +6621,6 @@ fn split_pane_pin_jumps_header_focus_and_palette_split_open() {
 
     let mut app = EditorApp::new(fs.clone(), 1200, 800, 1.0);
     let mut raster = BuiltinBitmapRasterizer;
-    let mut clip = MemoryClipboard::new();
     let mut host = HeadlessHost::new();
 
     app.open_folder(Path::new("/ws"), &mut host);
@@ -7053,7 +6654,6 @@ fn split_pane_pin_jumps_header_focus_and_palette_split_open() {
     app.handle_event(
         InputEvent::Command(AppCommand::JumpPin(3)),
         &mut raster,
-        &mut clip,
         &mut host,
     );
     assert_eq!(app.active_id, right_id, "non-visible pin must stay in the right pane");
@@ -7078,7 +6678,6 @@ fn split_pane_pin_jumps_header_focus_and_palette_split_open() {
             mods: Modifiers::NONE,
         },
         &mut raster,
-        &mut clip,
         &mut host,
     );
     app.handle_event(
@@ -7089,7 +6688,6 @@ fn split_pane_pin_jumps_header_focus_and_palette_split_open() {
             mods: Modifiers::NONE,
         },
         &mut raster,
-        &mut clip,
         &mut host,
     );
     assert!(!app.sidebar.is_focused(), "clicking a pane header must clear sidebar focus");
@@ -7100,7 +6698,6 @@ fn split_pane_pin_jumps_header_focus_and_palette_split_open() {
             text: Some(" ".into()),
         },
         &mut raster,
-        &mut clip,
         &mut host,
     );
     app.handle_event(
@@ -7110,7 +6707,6 @@ fn split_pane_pin_jumps_header_focus_and_palette_split_open() {
             text: Some("4".into()),
         },
         &mut raster,
-        &mut clip,
         &mut host,
     );
     assert_eq!(app.active_id, right_id);
@@ -7128,7 +6724,6 @@ fn split_pane_pin_jumps_header_focus_and_palette_split_open() {
     app.handle_event(
         InputEvent::Command(AppCommand::JumpPin(3)),
         &mut raster,
-        &mut clip,
         &mut host,
     );
     assert_eq!(app.active_id, right_id);
@@ -7148,7 +6743,6 @@ fn split_pane_pin_jumps_header_focus_and_palette_split_open() {
     app.handle_event(
         InputEvent::Command(AppCommand::QuickOpen),
         &mut raster,
-        &mut clip,
         &mut host,
     );
     app.palette.input.set_text("a.rs".to_string());
@@ -7163,7 +6757,6 @@ fn split_pane_pin_jumps_header_focus_and_palette_split_open() {
             text: None,
         },
         &mut raster,
-        &mut clip,
         &mut host,
     );
     assert_eq!(app.pane_count(), 2);
@@ -7205,7 +6798,6 @@ fn palette_list_and_preview_scrollbars_and_lazy_large_file_promotion() {
 
     let mut app = EditorApp::new(fs.clone(), 1200, 760, 1.0);
     let mut raster = BuiltinBitmapRasterizer;
-    let mut clip = MemoryClipboard::new();
     let mut host = HeadlessHost::new();
     app.open_folder(Path::new("/ws"), &mut host);
 
@@ -7213,7 +6805,6 @@ fn palette_list_and_preview_scrollbars_and_lazy_large_file_promotion() {
     app.handle_event(
         InputEvent::Command(AppCommand::QuickOpen),
         &mut raster,
-        &mut clip,
         &mut host,
     );
     app.render(&mut raster);
@@ -7237,7 +6828,6 @@ fn palette_list_and_preview_scrollbars_and_lazy_large_file_promotion() {
             mods: Modifiers::NONE,
         },
         &mut raster,
-        &mut clip,
         &mut host,
     );
     assert!(app.palette.is_open(), "clicking list scrollbar must not close palette");
@@ -7249,7 +6839,6 @@ fn palette_list_and_preview_scrollbars_and_lazy_large_file_promotion() {
             mods: Modifiers::NONE,
         },
         &mut raster,
-        &mut clip,
         &mut host,
     );
     app.handle_event(
@@ -7260,7 +6849,6 @@ fn palette_list_and_preview_scrollbars_and_lazy_large_file_promotion() {
             mods: Modifiers::NONE,
         },
         &mut raster,
-        &mut clip,
         &mut host,
     );
     app.render(&mut raster);
@@ -7310,7 +6898,6 @@ fn palette_list_and_preview_scrollbars_and_lazy_large_file_promotion() {
             mods: Modifiers::NONE,
         },
         &mut raster,
-        &mut clip,
         &mut host,
     );
     assert!(app.palette.preview_is_fully_loaded());
@@ -7326,7 +6913,6 @@ fn palette_list_and_preview_scrollbars_and_lazy_large_file_promotion() {
             mods: Modifiers::NONE,
         },
         &mut raster,
-        &mut clip,
         &mut host,
     );
     app.handle_event(
@@ -7337,7 +6923,6 @@ fn palette_list_and_preview_scrollbars_and_lazy_large_file_promotion() {
             mods: Modifiers::NONE,
         },
         &mut raster,
-        &mut clip,
         &mut host,
     );
     app.render(&mut raster);
@@ -7358,7 +6943,6 @@ fn palette_list_and_preview_scrollbars_and_lazy_large_file_promotion() {
             mods: Modifiers::NONE,
         },
         &mut raster,
-        &mut clip,
         &mut host,
     );
     let (_, _, scroll_after_page) = app.palette.preview_info().unwrap();
@@ -7372,7 +6956,6 @@ fn palette_list_and_preview_scrollbars_and_lazy_large_file_promotion() {
     app.handle_event(
         InputEvent::Command(AppCommand::ProjectSearch),
         &mut raster,
-        &mut clip,
         &mut host,
     );
     app.palette
@@ -7403,7 +6986,6 @@ fn palette_list_and_preview_scrollbars_and_lazy_large_file_promotion() {
             mods: Modifiers::NONE,
         },
         &mut raster,
-        &mut clip,
         &mut host,
     );
     assert!(app.palette.preview_is_fully_loaded());
@@ -7429,9 +7011,7 @@ fn trim_idle_caches_reclaims_caches_without_losing_edits_scroll_or_open_palette(
 
     let mut app = EditorApp::new(fs.clone(), 1000, 700, 1.0);
     let mut raster = BuiltinBitmapRasterizer;
-    let mut clip = MemoryClipboard::new();
     let mut host = HeadlessHost::new();
-    host.stay_alive_on_close = true;
 
     let ws = PathBuf::from("/ws");
     app.open_folder(&ws, &mut host);
@@ -7476,10 +7056,9 @@ fn trim_idle_caches_reclaims_caches_without_losing_edits_scroll_or_open_palette(
     app.handle_event(
         InputEvent::Command(AppCommand::CloseWindow),
         &mut raster,
-        &mut clip,
         &mut host,
     );
-    assert!(host.close_window_requested);
+    assert!(host.window_hidden);
     assert_eq!(
         app.palette.indexed_file_count(),
         0,
@@ -7529,7 +7108,6 @@ fn markdown_live_preview_defaults_toggle_split_checkbox_smart_enter_and_scrollin
 
     let mut app = EditorApp::new(fs.clone(), 1200, 800, 1.0);
     let mut raster = BuiltinBitmapRasterizer;
-    let mut clip = MemoryClipboard::new();
     let mut host = HeadlessHost::new();
     app.open_folder(Path::new("/ws"), &mut host);
 
@@ -7562,7 +7140,6 @@ fn markdown_live_preview_defaults_toggle_split_checkbox_smart_enter_and_scrollin
             mods: Modifiers::NONE,
         },
         &mut raster,
-        &mut clip,
         &mut host,
     );
     assert_eq!(app.view_mode, ViewMode::Source);
@@ -7578,7 +7155,6 @@ fn markdown_live_preview_defaults_toggle_split_checkbox_smart_enter_and_scrollin
     app.handle_event(
         InputEvent::Command(AppCommand::ToggleViewMode),
         &mut raster,
-        &mut clip,
         &mut host,
     );
     assert_eq!(app.view_mode, ViewMode::Specialized);
@@ -7596,7 +7172,6 @@ fn markdown_live_preview_defaults_toggle_split_checkbox_smart_enter_and_scrollin
             mods: Modifiers::NONE,
         },
         &mut raster,
-        &mut clip,
         &mut host,
     );
     app.render(&mut raster);
@@ -7634,7 +7209,6 @@ fn markdown_live_preview_defaults_toggle_split_checkbox_smart_enter_and_scrollin
             text: None,
         },
         &mut raster,
-        &mut clip,
         &mut host,
     );
     assert_eq!(
@@ -7650,7 +7224,6 @@ fn markdown_live_preview_defaults_toggle_split_checkbox_smart_enter_and_scrollin
             text: None,
         },
         &mut raster,
-        &mut clip,
         &mut host,
     );
     assert_eq!(
@@ -7694,7 +7267,6 @@ fn markdown_live_preview_survives_switching_between_pinned_markdown_files() {
     fs.add_file("/ws/b.md", b.into_bytes());
     let mut app = EditorApp::new(fs.clone(), 1200, 800, 2.0);
     let mut raster = BuiltinBitmapRasterizer;
-    let mut clip = MemoryClipboard::new();
     let mut host = HeadlessHost::new();
 
     let a_id = app
@@ -7712,7 +7284,6 @@ fn markdown_live_preview_survives_switching_between_pinned_markdown_files() {
             app.handle_event(
                 InputEvent::Command(AppCommand::JumpPin(slot)),
                 &mut raster,
-                &mut clip,
                 &mut host,
             );
             assert!(app.is_markdown_live_active());
@@ -7725,7 +7296,6 @@ fn markdown_live_preview_survives_switching_between_pinned_markdown_files() {
                 app.handle_event(
                     InputEvent::MouseMove { x_px: x, y_px: y, mods: Modifiers::NONE },
                     &mut raster,
-                    &mut clip,
                     &mut host,
                 );
                 app.handle_event(
@@ -7737,13 +7307,11 @@ fn markdown_live_preview_survives_switching_between_pinned_markdown_files() {
                         mods: Modifiers::NONE,
                     },
                     &mut raster,
-                    &mut clip,
                     &mut host,
                 );
                 app.handle_event(
                     InputEvent::MouseUp { x_px: x, y_px: y, button: MouseButton::Left, mods: Modifiers::NONE },
                     &mut raster,
-                    &mut clip,
                     &mut host,
                 );
                 app.render(&mut raster);
@@ -7772,7 +7340,6 @@ fn markdown_live_preview_checkbox_code_actions_and_table_editing() {
     fs.add_file("/ws/live.md", md.into_bytes());
     let mut app = EditorApp::new(fs.clone(), 1200, 800, 1.0);
     let mut raster = BuiltinBitmapRasterizer;
-    let mut clip = MemoryClipboard::new();
     let mut host = HeadlessHost::new();
     app.open_file_with_mode(Path::new("/ws/live.md"), OpenMode::Keep, &mut host)
         .unwrap();
@@ -7785,21 +7352,21 @@ fn markdown_live_preview_checkbox_code_actions_and_table_editing() {
         let r = md.interactive_control_rect(kind).unwrap_or_else(|| panic!("{kind:?} not painted"));
         ((r.x + r.w / 2) as f32, (r.y + r.h / 2) as f32)
     };
-    let click = |app: &mut EditorApp, raster: &mut BuiltinBitmapRasterizer, clip: &mut MemoryClipboard, host: &mut HeadlessHost, (x, y): (f32, f32)| {
+    let click = |app: &mut EditorApp, raster: &mut BuiltinBitmapRasterizer, host: &mut HeadlessHost, (x, y): (f32, f32)| {
         app.handle_event(
             InputEvent::MouseDown { x_px: x, y_px: y, button: MouseButton::Left, click_count: 1, mods: Modifiers::NONE },
-            raster, clip, host,
+            raster, host,
         );
         app.handle_event(
             InputEvent::MouseUp { x_px: x, y_px: y, button: MouseButton::Left, mods: Modifiers::NONE },
-            raster, clip, host,
+            raster, host,
         );
         app.render(raster);
     };
-    let key = |app: &mut EditorApp, raster: &mut BuiltinBitmapRasterizer, clip: &mut MemoryClipboard, host: &mut HeadlessHost, key: Key, mods: Modifiers, text: Option<&str>| {
+    let key = |app: &mut EditorApp, raster: &mut BuiltinBitmapRasterizer, host: &mut HeadlessHost, key: Key, mods: Modifiers, text: Option<&str>| {
         app.handle_event(
             InputEvent::KeyDown { key, mods, text: text.map(str::to_string) },
-            raster, clip, host,
+            raster, host,
         );
         app.render(raster);
     };
@@ -7810,7 +7377,7 @@ fn markdown_live_preview_checkbox_code_actions_and_table_editing() {
         matches!(app.specialized_view, Some(SpecializedView::Markdown(ref md))
             if md.interactive_control_rect(kind).is_some())
     };
-    let reveal = |app: &mut EditorApp, raster: &mut BuiltinBitmapRasterizer, clip: &mut MemoryClipboard, host: &mut HeadlessHost, kind: MarkdownHitKind| {
+    let reveal = |app: &mut EditorApp, raster: &mut BuiltinBitmapRasterizer, host: &mut HeadlessHost, kind: MarkdownHitKind| {
         for _ in 0..200 {
             app.render(raster);
             if painted(app, kind) {
@@ -7819,32 +7386,32 @@ fn markdown_live_preview_checkbox_code_actions_and_table_editing() {
             let vp = app.layout.viewport;
             app.handle_event(
                 InputEvent::Scroll { dx_px: 0.0, dy_px: 60.0, x_px: (vp.x + vp.w / 2) as f32, y_px: (vp.y + vp.h / 2) as f32, mods: Modifiers::NONE },
-                raster, clip, host,
+                raster, host,
             );
         }
         panic!("{kind:?} never scrolled into view");
     };
-    reveal(&mut app, &mut raster, &mut clip, &mut host, MarkdownHitKind::Checkbox { line: task_line });
+    reveal(&mut app, &mut raster, &mut host, MarkdownHitKind::Checkbox { line: task_line });
     let (top, sub) = (app.viewport.scroll_top_line, app.viewport.scroll_sub_y_px);
     let pt = control(&app, MarkdownHitKind::Checkbox { line: task_line });
-    click(&mut app, &mut raster, &mut clip, &mut host, pt);
+    click(&mut app, &mut raster, &mut host, pt);
     assert_eq!(app.doc.line_content(task_line).as_deref(), Some("- [x] Task far below the caret"));
     assert_eq!(app.caret, 0, "checkbox click must not move the caret");
     assert_eq!((app.viewport.scroll_top_line, app.viewport.scroll_sub_y_px), (top, sub), "checkbox click must not scroll");
     let pt = control(&app, MarkdownHitKind::Checkbox { line: task_line });
-    click(&mut app, &mut raster, &mut clip, &mut host, pt);
+    click(&mut app, &mut raster, &mut host, pt);
     assert_eq!(app.doc.line_content(task_line).as_deref(), Some("- [ ] Task far below the caret"));
     assert_eq!((app.viewport.scroll_top_line, app.viewport.scroll_sub_y_px), (top, sub));
 
     // 2. Code block: Copy puts the body (no fences) on the clipboard; Wrap toggles the view preference.
     let open_line = task_line + 2;
-    reveal(&mut app, &mut raster, &mut clip, &mut host, MarkdownHitKind::CodeCopy { open_line });
+    reveal(&mut app, &mut raster, &mut host, MarkdownHitKind::CodeCopy { open_line });
     let pt = control(&app, MarkdownHitKind::CodeCopy { open_line });
-    click(&mut app, &mut raster, &mut clip, &mut host, pt);
-    assert_eq!(clip.get_text().as_deref(), Some("fn main() {\n\tprintln!(\"hi\");\n}"));
+    click(&mut app, &mut raster, &mut host, pt);
+    assert_eq!(host.clipboard_get().as_deref(), Some("fn main() {\n\tprintln!(\"hi\");\n}"));
     assert_eq!(app.caret, 0, "Copy must not move the caret");
     let pt = control(&app, MarkdownHitKind::CodeToggleWrap { open_line });
-    click(&mut app, &mut raster, &mut clip, &mut host, pt);
+    click(&mut app, &mut raster, &mut host, pt);
     let Some(SpecializedView::Markdown(ref md_view)) = app.specialized_view else { unreachable!() };
     assert!(!md_view.code_wrap());
 
@@ -7854,41 +7421,41 @@ fn markdown_live_preview_checkbox_code_actions_and_table_editing() {
     app.caret = line_off(&mut app, header, 2);
     app.anchor = app.caret;
     app.render(&mut raster);
-    key(&mut app, &mut raster, &mut clip, &mut host, Key::Tab, Modifiers::NONE, None);
+    key(&mut app, &mut raster, &mut host, Key::Tab, Modifiers::NONE, None);
     let want = line_off(&mut app, header, 7);
     assert_eq!(app.caret, want);
-    key(&mut app, &mut raster, &mut clip, &mut host, Key::Tab, Modifiers::NONE, None);
+    key(&mut app, &mut raster, &mut host, Key::Tab, Modifiers::NONE, None);
     let want = line_off(&mut app, header + 2, 5);
     assert_eq!(app.caret, want, "Tab skips the separator row");
-    key(&mut app, &mut raster, &mut clip, &mut host, Key::Tab, Modifiers { shift: true, ..Modifiers::NONE }, None);
+    key(&mut app, &mut raster, &mut host, Key::Tab, Modifiers { shift: true, ..Modifiers::NONE }, None);
     let want = line_off(&mut app, header, 7);
     assert_eq!(app.caret, want);
-    key(&mut app, &mut raster, &mut clip, &mut host, Key::Enter, Modifiers::NONE, None);
+    key(&mut app, &mut raster, &mut host, Key::Enter, Modifiers::NONE, None);
     let want = line_off(&mut app, header + 2, 11);
     assert_eq!(app.caret, want);
 
     // Typing `|` inside a cell inserts an escaped pipe, so the column structure survives.
-    key(&mut app, &mut raster, &mut clip, &mut host, Key::Char('|'), Modifiers::NONE, Some("|"));
+    key(&mut app, &mut raster, &mut host, Key::Char('|'), Modifiers::NONE, Some("|"));
     assert_eq!(app.doc.line_content(header + 2).as_deref(), Some("| one | two\\| |"));
 
     // Enter on the last row appends a row; Enter on that empty row ends the table.
-    key(&mut app, &mut raster, &mut clip, &mut host, Key::Enter, Modifiers::NONE, None);
+    key(&mut app, &mut raster, &mut host, Key::Enter, Modifiers::NONE, None);
     assert_eq!(app.doc.line_content(header + 3).as_deref(), Some("|  |  |"));
-    key(&mut app, &mut raster, &mut clip, &mut host, Key::Enter, Modifiers::NONE, None);
+    key(&mut app, &mut raster, &mut host, Key::Enter, Modifiers::NONE, None);
     assert_eq!(app.doc.line_content(header + 3).as_deref(), Some(""));
     let want = line_off(&mut app, header + 3, 0);
     assert_eq!(app.caret, want);
 
     // `+ Col` (shown while the caret is in the table) inserts right of the caret's cell.
-    key(&mut app, &mut raster, &mut clip, &mut host, Key::Up, Modifiers::NONE, None);
+    key(&mut app, &mut raster, &mut host, Key::Up, Modifiers::NONE, None);
     let (caret_line, _) = app.doc.byte_to_line_col(app.caret);
     assert_eq!(caret_line, header + 2, "Up from below the table lands in its last row");
     let pt = control(&app, MarkdownHitKind::TableAddCol { start_line: header });
-    click(&mut app, &mut raster, &mut clip, &mut host, pt);
+    click(&mut app, &mut raster, &mut host, pt);
     assert_eq!(app.doc.line_content(header).as_deref(), Some("| A |  | B |"));
     assert_eq!(app.doc.line_content(header + 2).as_deref(), Some("| one |  | two\\| |"));
     let pt = control(&app, MarkdownHitKind::TableAddRow { start_line: header });
-    click(&mut app, &mut raster, &mut clip, &mut host, pt);
+    click(&mut app, &mut raster, &mut host, pt);
     assert_eq!(app.doc.line_content(header + 3).as_deref(), Some("|  |  |  |"));
 }
 
@@ -7912,7 +7479,6 @@ fn markdown_live_preview_fuzz_never_panics_and_keeps_caret_valid() {
         fs.add_file("/ws/f.md", seed_doc.as_bytes().to_vec());
         let mut app = EditorApp::new(fs.clone(), 900, 700, 2.0);
         let mut raster = BuiltinBitmapRasterizer;
-        let mut clip = MemoryClipboard::new();
         let mut host = HeadlessHost::new();
         app.open_file_with_mode(Path::new("/ws/f.md"), OpenMode::Keep, &mut host)
             .unwrap();
@@ -7963,7 +7529,7 @@ fn markdown_live_preview_fuzz_never_panics_and_keeps_caret_valid() {
                 _ => InputEvent::KeyDown { key: Key::PageDown, mods: none, text: None },
             };
             log.push(format!("{ev:?} | caret {} anchor {} len {}", app.caret, app.anchor, app.doc.len_bytes()));
-            app.handle_event(ev, &mut raster, &mut clip, &mut host);
+            app.handle_event(ev, &mut raster, &mut host);
             app.render(&mut raster);
             let len = app.doc.len_bytes();
             assert!(
@@ -7981,7 +7547,7 @@ fn markdown_live_preview_fuzz_never_panics_and_keeps_caret_valid() {
             assert!(text.is_char_boundary(col.min(text.len())), "seed {seed} step {step}: caret splits a char");
         }
         if !app.is_markdown_live_active() {
-            app.handle_event(InputEvent::Command(AppCommand::ToggleViewMode), &mut raster, &mut clip, &mut host);
+            app.handle_event(InputEvent::Command(AppCommand::ToggleViewMode), &mut raster, &mut host);
             app.render(&mut raster);
         }
     }
@@ -7998,33 +7564,32 @@ fn shift_scroll_scrolls_horizontally() {
     fs.add_file("/ws/long.txt", long.into_bytes());
     let mut app = EditorApp::new(fs.clone(), 900, 600, 2.0);
     let mut raster = BuiltinBitmapRasterizer;
-    let mut clip = MemoryClipboard::new();
     let mut host = HeadlessHost::new();
     app.open_file(Path::new("/ws/long.txt"), &mut host).unwrap();
     app.render(&mut raster);
     if app.viewport.word_wrap {
-        app.handle_event(InputEvent::Command(AppCommand::ToggleWrap), &mut raster, &mut clip, &mut host);
+        app.handle_event(InputEvent::Command(AppCommand::ToggleWrap), &mut raster, &mut host);
         app.render(&mut raster);
     }
     assert!(!app.viewport.word_wrap);
     let vp = app.layout.viewport;
     let (x, y) = ((vp.x + vp.w / 2) as f32, (vp.y + vp.h / 2) as f32);
     let shift = Modifiers { shift: true, ..Modifiers::NONE };
-    let scroll = |app: &mut EditorApp, clip: &mut MemoryClipboard, host: &mut HeadlessHost, dx, dy, mods| {
-        app.handle_event(InputEvent::Scroll { dx_px: dx, dy_px: dy, x_px: x, y_px: y, mods }, &mut BuiltinBitmapRasterizer, clip, host);
+    let scroll = |app: &mut EditorApp, host: &mut HeadlessHost, dx, dy, mods| {
+        app.handle_event(InputEvent::Scroll { dx_px: dx, dy_px: dy, x_px: x, y_px: y, mods }, &mut BuiltinBitmapRasterizer, host);
     };
 
-    scroll(&mut app, &mut clip, &mut host, 0.0, 120.0, shift);
+    scroll(&mut app, &mut host, 0.0, 120.0, shift);
     assert_eq!(app.viewport.scroll_x_px, 120.0);
     assert_eq!(app.viewport.scroll_top_line, 0);
     assert_eq!(app.viewport.scroll_sub_y_px, 0.0);
 
     // Already-horizontal (OS-swapped) deltas are left alone.
-    scroll(&mut app, &mut clip, &mut host, 30.0, 0.0, shift);
+    scroll(&mut app, &mut host, 30.0, 0.0, shift);
     assert_eq!(app.viewport.scroll_x_px, 150.0);
 
     // Without Shift a vertical gesture stays vertical.
-    scroll(&mut app, &mut clip, &mut host, 0.0, -60.0, Modifiers::NONE);
+    scroll(&mut app, &mut host, 0.0, -60.0, Modifiers::NONE);
     assert_eq!(app.viewport.scroll_x_px, 150.0);
     let _ = raster;
 }
@@ -8041,7 +7606,6 @@ fn shift_scroll_pans_unwrapped_markdown_code_block() {
     fs.add_file("/ws/code.md", md.into_bytes());
     let mut app = EditorApp::new(fs.clone(), 900, 600, 1.0);
     let mut raster = BuiltinBitmapRasterizer;
-    let mut clip = MemoryClipboard::new();
     let mut host = HeadlessHost::new();
     app.open_file_with_mode(Path::new("/ws/code.md"), OpenMode::Keep, &mut host).unwrap();
     app.render(&mut raster);
@@ -8054,8 +7618,8 @@ fn shift_scroll_pans_unwrapped_markdown_code_block() {
         _ => panic!("live preview expected"),
     };
     let (cx, cy) = ((r.x + r.w / 2) as f32, (r.y + r.h / 2) as f32);
-    app.handle_event(InputEvent::MouseDown { x_px: cx, y_px: cy, button: MouseButton::Left, click_count: 1, mods: Modifiers::NONE }, &mut raster, &mut clip, &mut host);
-    app.handle_event(InputEvent::MouseUp { x_px: cx, y_px: cy, button: MouseButton::Left, mods: Modifiers::NONE }, &mut raster, &mut clip, &mut host);
+    app.handle_event(InputEvent::MouseDown { x_px: cx, y_px: cy, button: MouseButton::Left, click_count: 1, mods: Modifiers::NONE }, &mut raster, &mut host);
+    app.handle_event(InputEvent::MouseUp { x_px: cx, y_px: cy, button: MouseButton::Left, mods: Modifiers::NONE }, &mut raster, &mut host);
     app.render(&mut raster);
 
     // A point inside the long code line: click it before and after Shift+scroll.
@@ -8069,20 +7633,20 @@ fn shift_scroll_pans_unwrapped_markdown_code_block() {
                 .is_some_and(|r| y > (r.y + r.h + 12) as f32)
         })
         .expect("a y below the code header");
-    let click_col = |app: &mut EditorApp, raster: &mut BuiltinBitmapRasterizer, clip: &mut MemoryClipboard, host: &mut HeadlessHost| {
-        app.handle_event(InputEvent::MouseDown { x_px: x, y_px: code_y, button: MouseButton::Left, click_count: 1, mods: Modifiers::NONE }, raster, clip, host);
-        app.handle_event(InputEvent::MouseUp { x_px: x, y_px: code_y, button: MouseButton::Left, mods: Modifiers::NONE }, raster, clip, host);
+    let click_col = |app: &mut EditorApp, raster: &mut BuiltinBitmapRasterizer, host: &mut HeadlessHost| {
+        app.handle_event(InputEvent::MouseDown { x_px: x, y_px: code_y, button: MouseButton::Left, click_count: 1, mods: Modifiers::NONE }, raster, host);
+        app.handle_event(InputEvent::MouseUp { x_px: x, y_px: code_y, button: MouseButton::Left, mods: Modifiers::NONE }, raster, host);
         app.render(raster);
         app.doc.byte_to_line_col(app.caret)
     };
-    let (line_before, col_before) = click_col(&mut app, &mut raster, &mut clip, &mut host);
+    let (line_before, col_before) = click_col(&mut app, &mut raster, &mut host);
     assert_eq!(line_before, 3, "click should land in the code body");
     let (top, sub) = (app.viewport.scroll_top_line, app.viewport.scroll_sub_y_px);
     let shift = Modifiers { shift: true, ..Modifiers::NONE };
-    app.handle_event(InputEvent::Scroll { dx_px: 0.0, dy_px: 200.0, x_px: x, y_px: code_y, mods: shift }, &mut raster, &mut clip, &mut host);
+    app.handle_event(InputEvent::Scroll { dx_px: 0.0, dy_px: 200.0, x_px: x, y_px: code_y, mods: shift }, &mut raster, &mut host);
     app.render(&mut raster);
     assert_eq!((app.viewport.scroll_top_line, app.viewport.scroll_sub_y_px), (top, sub), "Shift+scroll must not scroll vertically");
-    let (line_after, col_after) = click_col(&mut app, &mut raster, &mut clip, &mut host);
+    let (line_after, col_after) = click_col(&mut app, &mut raster, &mut host);
     assert_eq!(line_after, 3);
     assert!(col_after > col_before + 10, "code block should have panned: {col_before} -> {col_after}");
 }
@@ -8100,7 +7664,6 @@ fn shift_scroll_pans_code_block_in_inactive_split_pane() {
     fs.add_file("/ws/code.md", md.into_bytes());
     let mut app = EditorApp::new(fs.clone(), 1400, 700, 1.0);
     let mut raster = BuiltinBitmapRasterizer;
-    let mut clip = MemoryClipboard::new();
     let mut host = HeadlessHost::new();
     app.open_file_with_mode(Path::new("/ws/code.md"), OpenMode::Keep, &mut host).unwrap();
     app.render(&mut raster);
@@ -8111,14 +7674,14 @@ fn shift_scroll_pans_code_block_in_inactive_split_pane() {
         _ => panic!("live preview expected"),
     };
     let (cx, cy) = ((r.x + r.w / 2) as f32, (r.y + r.h / 2) as f32);
-    app.handle_event(InputEvent::MouseDown { x_px: cx, y_px: cy, button: MouseButton::Left, click_count: 1, mods: Modifiers::NONE }, &mut raster, &mut clip, &mut host);
-    app.handle_event(InputEvent::MouseUp { x_px: cx, y_px: cy, button: MouseButton::Left, mods: Modifiers::NONE }, &mut raster, &mut clip, &mut host);
+    app.handle_event(InputEvent::MouseDown { x_px: cx, y_px: cy, button: MouseButton::Left, click_count: 1, mods: Modifiers::NONE }, &mut raster, &mut host);
+    app.handle_event(InputEvent::MouseUp { x_px: cx, y_px: cy, button: MouseButton::Left, mods: Modifiers::NONE }, &mut raster, &mut host);
     app.render(&mut raster);
     // The code row's offset from the top of the text area (the same in every pane).
     let code_dy = r.y + r.h + 16 - app.layout.viewport.y;
 
     let first_pane = app.active_id;
-    app.handle_event(InputEvent::Command(AppCommand::SplitPane), &mut raster, &mut clip, &mut host);
+    app.handle_event(InputEvent::Command(AppCommand::SplitPane), &mut raster, &mut host);
     app.render(&mut raster);
     assert_ne!(app.active_id, first_pane, "the split should focus the new pane");
     let body = app.layout.grid.get(first_pane).expect("first pane still laid out").body;
@@ -8133,7 +7696,7 @@ fn shift_scroll_pans_code_block_in_inactive_split_pane() {
     };
     let before = snapshot(&app);
     let shift = Modifiers { shift: true, ..Modifiers::NONE };
-    app.handle_event(InputEvent::Scroll { dx_px: 0.0, dy_px: 150.0, x_px: (body.x + body.w / 2) as f32, y_px: code_y as f32, mods: shift }, &mut raster, &mut clip, &mut host);
+    app.handle_event(InputEvent::Scroll { dx_px: 0.0, dy_px: 150.0, x_px: (body.x + body.w / 2) as f32, y_px: code_y as f32, mods: shift }, &mut raster, &mut host);
     app.render(&mut raster);
     assert_ne!(before, snapshot(&app), "the inactive pane's code block should have panned");
     assert_ne!(app.active_id, first_pane, "scrolling must not steal focus");
@@ -8150,12 +7713,11 @@ fn markdown_enter_steps_out_of_nested_lists_and_quotes() {
     fs.add_file("/ws/list.md", b"1. one\n   - child\n\n> > quote\n".to_vec());
     let mut app = EditorApp::new(fs.clone(), 900, 600, 2.0);
     let mut raster = BuiltinBitmapRasterizer;
-    let mut clip = MemoryClipboard::new();
     let mut host = HeadlessHost::new();
     app.open_file_with_mode(Path::new("/ws/list.md"), OpenMode::Keep, &mut host).unwrap();
     app.render(&mut raster);
     let mut send = |app: &mut EditorApp, ev: InputEvent| {
-        app.handle_event(ev, &mut raster, &mut clip, &mut host);
+        app.handle_event(ev, &mut raster, &mut host);
         app.render(&mut raster);
     };
     let enter = || InputEvent::KeyDown { key: Key::Enter, mods: Modifiers::NONE, text: None };
@@ -8187,4 +7749,192 @@ fn markdown_enter_steps_out_of_nested_lists_and_quotes() {
     assert_eq!(caret_line(&mut app), ("> ".to_string(), 2));
     send(&mut app, enter());
     assert_eq!(caret_line(&mut app), (String::new(), 0));
+}
+
+/// Shortcuts, labels and menu wording follow `Conventions` for every OS, with no conflicts.
+#[test]
+fn conventions_drive_shortcuts_and_labels_on_every_os() {
+    use editor_platform::{Conventions, HostInfo, LabelStyle, Os};
+    for os in Os::ALL {
+        let fs = Arc::new(MemoryFileSystem::new());
+        fs.add_file("/w/a.rs", b"fn a() {}\n".to_vec());
+        let mut app = EditorApp::new(fs, 1000, 700, 1.0);
+        app.set_host_info(HostInfo { os, ..Default::default() });
+        let conv = Conventions::for_os(os);
+        let mut raster = BuiltinBitmapRasterizer;
+        let mut host = HeadlessHost::new();
+
+        assert!(app.keymap.conflicts().is_empty(), "{os:?}: {:?}", app.keymap.conflicts());
+        assert_eq!(app.conventions().reveal_label, conv.reveal_label);
+
+        // The platform's physical primary key drives `⇧⌘P` / `Ctrl+Shift+P`.
+        let physical_primary = Modifiers {
+            meta: conv.primary_is_meta,
+            ctrl: !conv.primary_is_meta,
+            shift: true,
+            ..Modifiers::NONE
+        };
+        app.handle_event(
+            InputEvent::KeyDown { key: Key::Char('p'), mods: physical_primary, text: None },
+            &mut raster,
+            &mut host,
+        );
+        assert!(app.palette.is_open(), "{os:?}: primary+shift+P opens the palette");
+
+        // The other platform's primary does nothing here.
+        let mut other = physical_primary;
+        std::mem::swap(&mut other.meta, &mut other.ctrl);
+        assert_eq!(app.keymap.lookup_command(Key::Char('p'), other), None, "{os:?}");
+
+        let labels: Vec<_> = app.keymap.to_display_items();
+        let label = |id: &str| labels.iter().find(|i| i.id == id).unwrap().keys.clone();
+        match conv.shortcut_labels {
+            LabelStyle::Glyphs => {
+                assert_eq!(label("command-palette"), "⇧⌘P");
+                assert_eq!(label("swap-panes"), "⌃⌘\\");
+                assert_eq!(label("zoom-in"), "⌘+");
+            }
+            LabelStyle::Text => {
+                assert_eq!(label("command-palette"), "Ctrl+Shift+P");
+                assert_eq!(label("swap-panes"), "Ctrl+Alt+Shift+\\");
+                assert_eq!(label("focus-left"), "Ctrl+Alt+Left");
+                assert!(labels.iter().all(|i| !i.keys.contains('⌘')), "{os:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn prefs_import_legacy_settings_once_and_batch_writes() {
+    let fs = Arc::new(MemoryFileSystem::new());
+    let mut raster = BuiltinBitmapRasterizer;
+    let mut host = HeadlessHost::new();
+    let info = editor_platform::HostInfo {
+        state_dir: Some(PathBuf::from("/state")),
+        ..Default::default()
+    };
+    let legacy = || -> editor_app::PrefsImport {
+        Box::new(|keys: &[&str]| {
+            assert!(keys.contains(&"Theme"));
+            vec![
+                ("Theme".to_string(), "dark".to_string()),
+                ("NotOurs".to_string(), "x".to_string()),
+            ]
+        })
+    };
+
+    // 1. First run (no prefs file): legacy settings are imported, unknown keys dropped.
+    let mut app = EditorApp::new(fs.clone(), 800, 600, 1.0);
+    app.set_host_info(info.clone());
+    app.set_prefs_import(Some(legacy()));
+    app.load_preferences();
+    assert_eq!(app.theme_pref, ThemePreference::Dark);
+    assert_eq!(app.pref("NotOurs"), None);
+
+    // 2. The import is written in a batch ~1 s later (following the app's own wakeups).
+    let flush_at = editor_platform::PREFS_FLUSH_DELAY_MS;
+    while let Some(t) = app.next_wakeup_ms().filter(|&t| t <= flush_at) {
+        host.now_ms = t;
+        app.handle_event(InputEvent::Wake, &mut raster, &mut host);
+    }
+    assert_eq!(host.now_ms, flush_at, "the write is one of the scheduled wakeups");
+    let mut saved = Vec::new();
+    editor_platform::FileSystem::read_prefix_into(
+        fs.as_ref(),
+        std::path::Path::new("/state/prefs"),
+        1 << 20,
+        &mut saved,
+    )
+    .unwrap();
+    let saved = String::from_utf8(saved).unwrap();
+    assert!(saved.contains("Theme\tdark"));
+    app.handle_event(InputEvent::FocusChanged(false), &mut raster, &mut host);
+    assert_eq!(app.next_wakeup_ms(), None, "nothing left to write");
+
+    // 3. Once a prefs file exists, legacy settings are never imported over it.
+    app.set_pref("Theme", "light");
+    app.flush_prefs();
+    let mut app2 = EditorApp::new(fs, 800, 600, 1.0);
+    app2.set_host_info(info);
+    app2.set_prefs_import(Some(legacy()));
+    app2.load_preferences();
+    assert_eq!(app2.theme_pref, ThemePreference::Light);
+}
+
+#[test]
+fn app_drains_ipc_on_wake_answers_each_and_closes_inbox_on_quit() {
+    use editor_platform::ipc::{IpcCommand, IpcInbox, PendingIpc};
+    use std::sync::Mutex;
+
+    #[derive(Clone, Default)]
+    struct Wire(Arc<Mutex<Vec<u8>>>);
+    impl std::io::Write for Wire {
+        fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(b);
+            Ok(b.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    // The transport guard reports when the inbox is dropped (endpoint closed).
+    struct Guard(Arc<Mutex<bool>>);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            *self.0.lock().unwrap() = true;
+        }
+    }
+
+    let fs = Arc::new(MemoryFileSystem::new());
+    let mut app = EditorApp::new(fs, 800, 600, 1.0);
+    let mut raster = BuiltinBitmapRasterizer;
+    let mut host = HeadlessHost::new();
+    let (tx, rx) = std::sync::mpsc::sync_channel(8);
+    let closed = Arc::new(Mutex::new(false));
+    app.set_ipc_inbox(Some(IpcInbox::new(rx, Box::new(Guard(Arc::clone(&closed))))));
+
+    let (status, focus, quit) = (Wire::default(), Wire::default(), Wire::default());
+    tx.send(PendingIpc::new(IpcCommand::Status, Box::new(status.clone()))).unwrap();
+    tx.send(PendingIpc::new(IpcCommand::Action("focus".into()), Box::new(focus.clone())))
+        .unwrap();
+    tx.send(PendingIpc::new(IpcCommand::Quit { force: true }, Box::new(quit.clone())))
+        .unwrap();
+    app.handle_event(InputEvent::Wake, &mut raster, &mut host);
+
+    assert!(String::from_utf8_lossy(&status.0.lock().unwrap()).contains("\"dirty\""));
+    assert!(!focus.0.lock().unwrap().is_empty(), "every command gets a reply");
+    assert_eq!(host.show_window_requests, 1);
+    assert!(!quit.0.lock().unwrap().is_empty(), "the quit reply is sent before quitting");
+    assert!(host.quit_requested);
+    assert!(*closed.lock().unwrap(), "quitting closes the IPC endpoint");
+}
+
+#[test]
+fn line_based_wheel_scrolls_by_the_real_line_height() {
+    let text: String = (0..400).map(|i| format!("line {i}\n")).collect();
+    let fs = Arc::new(MemoryFileSystem::new());
+    fs.add_file("/p/a.txt", text.into_bytes());
+    let mut raster = BuiltinBitmapRasterizer;
+    let mut host = HeadlessHost::new();
+    let open = |host: &mut HeadlessHost| {
+        let mut app = EditorApp::new(fs.clone(), 900, 600, 1.0);
+        app.open_file(std::path::Path::new("/p/a.txt"), host).unwrap();
+        app.render(&mut BuiltinBitmapRasterizer);
+        app
+    };
+    let (x, y) = {
+        let app = open(&mut host);
+        let v = app.layout.viewport;
+        ((v.x + v.w / 2) as f32, (v.y + v.h / 2) as f32)
+    };
+
+    let mut by_lines = open(&mut host);
+    by_lines.handle_event(
+        InputEvent::ScrollLines { dx: 0.0, dy: 3.0, x_px: x, y_px: y, mods: Modifiers::NONE },
+        &mut raster,
+        &mut host,
+    );
+    by_lines.render(&mut raster);
+    assert_eq!(by_lines.viewport.scroll_top_line, 3, "three wheel lines scroll three lines");
+    assert_eq!(by_lines.viewport.scroll_sub_y_px, 0.0);
 }

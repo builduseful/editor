@@ -5,18 +5,54 @@
 //!   pure Rust file reads (`< 50 µs`, zero subprocesses, works even without `git` installed,
 //!   supports normal repos, worktrees, and submodules).
 //! - Working-tree file status (`query_status`) and `HEAD` file baseline (`read_head_file`)
-//!   use `git --no-optional-locks` with `GIT_OPTIONAL_LOCKS=0` so `editor` NEVER races with
-//!   the user's own `git commit`/`rebase` over `.git/index.lock`.
+//!   run `git --no-optional-locks` (arguments built here, executed by `Services::git`) so
+//!   `editor` NEVER races with the user's own `git commit`/`rebase` over `.git/index.lock`.
 //! - Callers run `query_status` / `read_head_file` on short-lived background threads strictly
 //!   in response to OS events (folder open, file open, save, focus, `FsChanged`) — zero timers.
 
+use crate::fs::{FileSystem, FsError};
+use crate::services::Services;
 use std::collections::{HashMap, HashSet};
-use std::fs;
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
 
 /// Maximum file size fetched from `git show HEAD:<rel>` for live gutter diff (2 MiB).
 pub const MAX_GIT_HEAD_FILE_BYTES: usize = 2 * 1024 * 1024;
+
+/// Largest `.git` metadata file read (`HEAD`, `config`, `gitdir:` pointers). Real ones are tiny;
+/// anything bigger is hostile or corrupt and is treated as unreadable (untrusted for config).
+const MAX_GIT_META_BYTES: usize = 1024 * 1024;
+
+/// Outcome of reading a small `.git` metadata file.
+enum Meta {
+    Missing,
+    /// Exists but is too large, not a regular file, or unreadable.
+    Unreadable,
+    Text(String),
+}
+
+fn read_meta(fs: &dyn FileSystem, path: &Path) -> Meta {
+    let mut buf = Vec::new();
+    match fs.read_prefix_into(path, MAX_GIT_META_BYTES + 1, &mut buf) {
+        Err(FsError::NotFound(_)) => Meta::Missing,
+        Ok(Some(_)) if buf.len() <= MAX_GIT_META_BYTES => {
+            // Git config is bytes; lossy decoding keeps every ASCII keyword visible to checks.
+            Meta::Text(String::from_utf8_lossy(&buf).into_owned())
+        }
+        _ => Meta::Unreadable,
+    }
+}
+
+fn read_meta_text(fs: &dyn FileSystem, path: &Path) -> Option<String> {
+    match read_meta(fs, path) {
+        Meta::Text(t) => Some(t),
+        _ => None,
+    }
+}
+
+fn exists(fs: &dyn FileSystem, path: &Path) -> bool {
+    fs.stat(path).is_ok()
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GitRepo {
@@ -136,9 +172,9 @@ impl GitStatusCache {
 }
 
 /// Walk upward from `start` looking for a `.git` directory or worktree/submodule `.git` file.
-pub fn discover_repo(start: &Path) -> Option<GitRepo> {
-    let canonical_start = fs::canonicalize(start).unwrap_or_else(|_| start.to_path_buf());
-    let mut cur = if canonical_start.is_file() {
+pub fn discover_repo(fs: &dyn FileSystem, start: &Path) -> Option<GitRepo> {
+    let canonical_start = fs.canonicalize(start).unwrap_or_else(|_| start.to_path_buf());
+    let mut cur = if fs.stat(&canonical_start).is_ok_and(|s| s.is_file) {
         canonical_start.parent()?.to_path_buf()
     } else {
         canonical_start
@@ -146,15 +182,15 @@ pub fn discover_repo(start: &Path) -> Option<GitRepo> {
 
     loop {
         let dot_git = cur.join(".git");
-        if let Ok(meta) = fs::metadata(&dot_git) {
-            if meta.is_dir() {
+        if let Ok(meta) = fs.stat(&dot_git) {
+            if meta.is_dir {
                 return Some(GitRepo {
                     workdir: cur,
                     git_dir: dot_git,
                 });
             }
-            if meta.is_file() {
-                if let Ok(raw) = fs::read_to_string(&dot_git) {
+            if meta.is_file {
+                if let Some(raw) = read_meta_text(fs, &dot_git) {
                     if let Some(rest) = raw
                         .lines()
                         .next()
@@ -162,7 +198,7 @@ pub fn discover_repo(start: &Path) -> Option<GitRepo> {
                     {
                         let p = PathBuf::from(rest.trim());
                         let resolved = if p.is_absolute() { p } else { cur.join(p) };
-                        let git_dir = fs::canonicalize(&resolved).unwrap_or(resolved);
+                        let git_dir = fs.canonicalize(&resolved).unwrap_or(resolved);
                         return Some(GitRepo {
                             workdir: cur,
                             git_dir,
@@ -179,14 +215,14 @@ pub fn discover_repo(start: &Path) -> Option<GitRepo> {
 
 /// Parse `<git_dir>/HEAD` directly in pure Rust (`< 50 µs`, zero subprocesses).
 /// Returns a concise status-bar label such as `"main"`, `"feat/x"`, `"6b66e84"`, or `"main (rebase)"`.
-pub fn read_branch_label(git_dir: &Path) -> Option<String> {
-    let head = fs::read_to_string(git_dir.join("HEAD")).ok()?;
+pub fn read_branch_label(fs: &dyn FileSystem, git_dir: &Path) -> Option<String> {
+    let head = read_meta_text(fs, &git_dir.join("HEAD"))?;
     let mut label = parse_head_contents(&head)?;
-    if git_dir.join("rebase-merge").exists() || git_dir.join("rebase-apply").exists() {
+    if exists(fs, &git_dir.join("rebase-merge")) || exists(fs, &git_dir.join("rebase-apply")) {
         label.push_str(" (rebase)");
-    } else if git_dir.join("MERGE_HEAD").exists() {
+    } else if exists(fs, &git_dir.join("MERGE_HEAD")) {
         label.push_str(" (merge)");
-    } else if git_dir.join("CHERRY_PICK_HEAD").exists() {
+    } else if exists(fs, &git_dir.join("CHERRY_PICK_HEAD")) {
         label.push_str(" (cherry-pick)");
     }
     Some(label)
@@ -216,27 +252,25 @@ pub fn parse_head_contents(raw: &str) -> Option<String> {
 }
 
 /// Convert `path` inside `workdir` into Git's canonical forward-slash relative path (`a/b/c.rs`).
-pub fn repo_relative_slash_path(workdir: &Path, path: &Path) -> Option<String> {
+/// `None` for paths outside `workdir`, the root itself, or anything that is not plain UTF-8
+/// names (Git would otherwise be handed a lossy or `..`-escaping pathspec).
+pub fn repo_relative_slash_path(fs: &dyn FileSystem, workdir: &Path, path: &Path) -> Option<String> {
     let owned_canonical: PathBuf;
     let rel = match path.strip_prefix(workdir) {
         Ok(r) => r,
         Err(_) => {
-            owned_canonical = fs::canonicalize(path).ok()?;
+            owned_canonical = fs.canonicalize(path).ok()?;
             owned_canonical.strip_prefix(workdir).ok()?
         }
     };
-    let mut out = String::new();
-    for (i, comp) in rel.components().enumerate() {
-        if i > 0 {
-            out.push('/');
+    let mut parts = Vec::new();
+    for comp in rel.components() {
+        match comp {
+            std::path::Component::Normal(name) => parts.push(name.to_str()?),
+            _ => return None,
         }
-        out.push_str(&comp.as_os_str().to_string_lossy());
     }
-    if out.is_empty() {
-        None
-    } else {
-        Some(out)
-    }
+    (!parts.is_empty()).then(|| parts.join("/"))
 }
 
 /// Parse `git status --porcelain=v1 -z` raw NUL-delimited output into a [`GitStatusMap`].
@@ -344,141 +378,164 @@ const HARDENING_ARGS: [&str; 4] = ["-c", "core.fsmonitor=false", "-c", "core.unt
 /// Opening an untrusted folder must never run code. Besides the `-c` overrides above, refuse to
 /// run `git` at all when the repo-local config (or `info/attributes`) could make Git spawn a
 /// repo-chosen program: `[include]` / `[includeIf]` (can pull in unscanned files) and `[filter]`
-/// drivers whose `clean` / `smudge` / `process` command is not Git LFS. Normal repositories are
-/// unaffected; hostile ones simply get no Git decorations.
-pub fn repo_config_is_trusted(workdir: &Path) -> bool {
-    let Some(repo) = discover_repo(workdir) else {
+/// drivers whose `clean` / `smudge` / `process` command is not exactly Git LFS's. Normal
+/// repositories are unaffected; hostile ones simply get no Git decorations. Fails closed: a
+/// config file that exists but cannot be read in full counts as untrusted.
+pub fn repo_config_is_trusted(fs: &dyn FileSystem, workdir: &Path) -> bool {
+    let Some(repo) = discover_repo(fs, workdir) else {
         return true;
     };
     let mut dirs = vec![repo.git_dir.clone()];
-    if let Ok(raw) = fs::read_to_string(repo.git_dir.join("commondir")) {
-        let p = PathBuf::from(raw.trim());
-        dirs.push(if p.is_absolute() { p } else { repo.git_dir.join(p) });
+    match read_meta(fs, &repo.git_dir.join("commondir")) {
+        Meta::Missing => {}
+        Meta::Unreadable => return false,
+        Meta::Text(raw) => {
+            let p = PathBuf::from(raw.trim());
+            dirs.push(if p.is_absolute() { p } else { repo.git_dir.join(p) });
+        }
     }
     for dir in dirs {
         for name in ["config", "config.worktree"] {
-            if let Ok(text) = fs::read_to_string(dir.join(name)) {
-                if !config_text_is_trusted(&text) {
-                    return false;
-                }
+            match read_meta(fs, &dir.join(name)) {
+                Meta::Missing => {}
+                Meta::Unreadable => return false,
+                Meta::Text(text) if !config_text_is_trusted(&text) => return false,
+                Meta::Text(_) => {}
             }
         }
-        if let Ok(text) = fs::read_to_string(dir.join("info/attributes")) {
-            if text.to_ascii_lowercase().contains("filter=") && !text.contains("filter=lfs") {
-                return false;
-            }
+        match read_meta(fs, &dir.join("info").join("attributes")) {
+            Meta::Missing => {}
+            Meta::Unreadable => return false,
+            Meta::Text(text) if !attributes_text_is_trusted(&text) => return false,
+            Meta::Text(_) => {}
         }
     }
     true
 }
+
+/// Every `filter=<driver>` in an attributes file must name Git LFS.
+fn attributes_text_is_trusted(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    lower.match_indices("filter=").all(|(i, m)| {
+        let driver = &lower[i + m.len()..];
+        let end = driver
+            .find(|c: char| c.is_whitespace())
+            .unwrap_or(driver.len());
+        &driver[..end] == "lfs"
+    })
+}
+
+/// The exact commands `git lfs install` writes; filters run through a shell, so anything else
+/// (including extra arguments or `;`) is refused.
+const LFS_FILTER_COMMANDS: [&str; 3] = [
+    "git-lfs clean -- %f",
+    "git-lfs smudge -- %f",
+    "git-lfs filter-process",
+];
 
 fn config_text_is_trusted(text: &str) -> bool {
     let mut section = String::new();
     for raw in text.lines() {
-        let line = raw.trim();
-        if line.starts_with('[') {
-            section = line.to_ascii_lowercase();
-            if section.starts_with("[include") {
+        let mut line = raw.trim();
+        if let Some(header) = line.strip_prefix('[') {
+            // Git allows a key on the same line as its section header: `[filter "x"] clean = y`.
+            let Some((name, rest)) = header.split_once(']') else {
+                return false; // malformed: refuse rather than guess what Git would parse
+            };
+            section = name.trim().to_ascii_lowercase();
+            if section.starts_with("include") {
                 return false;
             }
+            line = rest.trim();
+        }
+        if !section.starts_with("filter") || line.is_empty() {
             continue;
         }
-        if section.starts_with("[filter") {
-            let lower = line.to_ascii_lowercase();
-            let is_cmd = ["clean", "smudge", "process"].iter().any(|k| {
-                lower
-                    .strip_prefix(k)
-                    .is_some_and(|r| r.trim_start().starts_with('='))
-            });
-            if is_cmd {
-                let value = line.split_once('=').map(|(_, v)| v.trim()).unwrap_or("");
-                let value = value.trim_matches('"').trim();
-                if !(value.starts_with("git-lfs ") || value.starts_with("git lfs ")) {
-                    return false;
-                }
+        let (key, value) = line.split_once('=').unwrap_or((line, ""));
+        let key = key.trim().to_ascii_lowercase();
+        if matches!(key.as_str(), "clean" | "smudge" | "process") {
+            let value = value.trim();
+            let value = value
+                .strip_prefix('"')
+                .and_then(|v| v.strip_suffix('"'))
+                .unwrap_or(value);
+            if !LFS_FILTER_COMMANDS.contains(&value) {
+                return false;
             }
         }
     }
     true
 }
 
-/// Run `git --no-optional-locks status --porcelain=v1 -z --untracked-files=normal --ignore-submodules=dirty`
-/// inside `workdir`. When `scope` is strictly a subdirectory inside `workdir` (e.g. an open
-/// monorepo package folder), passes `-- <rel_scope>` so Git only walks that subtree.
-/// Returns `None` if `git` is unavailable or fails.
-pub fn query_status(workdir: &Path, scope: Option<&Path>) -> Option<GitStatusMap> {
-    if !repo_config_is_trusted(workdir) {
-        return None;
-    }
-    let mut cmd = Command::new("git");
-    cmd.env("GIT_OPTIONAL_LOCKS", "0")
-        .arg("--no-optional-locks")
-        .args(HARDENING_ARGS)
-        .arg("-C")
-        .arg(workdir)
-        .args([
+/// Largest `git status` output accepted (a huge untracked tree just loses decorations).
+pub const MAX_GIT_STATUS_BYTES: usize = 32 * 1024 * 1024;
+
+/// Arguments common to every `git` run: never take optional locks (so we never race the user's
+/// own commits over `.git/index.lock`) and neutralise repo-controlled program execution.
+fn base_args(workdir: &Path) -> Vec<OsString> {
+    let mut args: Vec<OsString> = vec!["--no-optional-locks".into()];
+    args.extend(HARDENING_ARGS.iter().map(OsString::from));
+    args.push("-C".into());
+    args.push(workdir.as_os_str().to_owned());
+    args
+}
+
+/// `git status --porcelain=v1 -z --untracked-files=normal --ignore-submodules=dirty`, limited to
+/// `scope` when it is a strict subdirectory of `workdir` (e.g. a monorepo package folder).
+pub fn status_args(fs: &dyn FileSystem, workdir: &Path, scope: Option<&Path>) -> Vec<OsString> {
+    let mut args = base_args(workdir);
+    args.extend(
+        [
             "status",
             "--porcelain=v1",
             "-z",
             "--untracked-files=normal",
             "--ignore-submodules=dirty",
-        ]);
-    if let Some(rel_scope) = scope.and_then(|s| repo_relative_slash_path(workdir, s)) {
-        cmd.arg("--").arg(rel_scope);
+        ]
+        .map(OsString::from),
+    );
+    if let Some(rel_scope) = scope.and_then(|s| repo_relative_slash_path(fs, workdir, s)) {
+        args.push("--".into());
+        args.push(rel_scope.into());
     }
-    cmd.stdin(Stdio::null()).stderr(Stdio::null());
-    #[cfg(target_os = "windows")]
-    {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
-    }
-    let out = cmd.output().ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    Some(parse_porcelain_z(workdir, &out.stdout))
+    args
 }
 
-/// Fetch `HEAD:<rel_slash>` content bytes via `git --no-optional-locks show`, capped at
-/// [`MAX_GIT_HEAD_FILE_BYTES`]. Returns `None` for untracked, binary/oversized, or unavailable files.
-pub fn read_head_file(workdir: &Path, path: &Path) -> Option<Vec<u8>> {
-    if !repo_config_is_trusted(workdir) {
+/// `git cat-file blob HEAD:<rel>` (unlike `show`, never applies textconv or filters).
+pub fn head_blob_args(fs: &dyn FileSystem, workdir: &Path, path: &Path) -> Option<Vec<OsString>> {
+    let rel = repo_relative_slash_path(fs, workdir, path)?;
+    let mut args = base_args(workdir);
+    args.extend(["cat-file".into(), "blob".into(), format!("HEAD:{rel}").into()]);
+    Some(args)
+}
+
+/// Working-tree status of `workdir` (see [`status_args`]); `None` for untrusted repos or when
+/// `git` is unavailable or fails.
+pub fn query_status(
+    fs: &dyn FileSystem,
+    services: &dyn Services,
+    workdir: &Path,
+    scope: Option<&Path>,
+) -> Option<GitStatusMap> {
+    if !repo_config_is_trusted(fs, workdir) {
         return None;
     }
-    let rel = repo_relative_slash_path(workdir, path)?;
-    let spec = format!("HEAD:{rel}");
-    let mut cmd = Command::new("git");
-    // `cat-file blob` never applies textconv / smudge / clean filters (unlike `show`).
-    cmd.env("GIT_OPTIONAL_LOCKS", "0")
-        .arg("--no-optional-locks")
-        .args(HARDENING_ARGS)
-        .arg("-C")
-        .arg(workdir)
-        .args(["cat-file", "blob", &spec])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null());
-    #[cfg(target_os = "windows")]
-    {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
-    }
-    let mut child = cmd.spawn().ok()?;
-    let mut stdout = child.stdout.take()?;
-    let mut buf = Vec::new();
-    let limit = (MAX_GIT_HEAD_FILE_BYTES + 1) as u64;
-    let read_ok = std::io::Read::read_to_end(&mut std::io::Read::take(&mut stdout, limit), &mut buf).is_ok();
-    drop(stdout);
-    if !read_ok || buf.len() > MAX_GIT_HEAD_FILE_BYTES {
-        let _ = child.kill();
-        let _ = child.wait();
+    let out = services.git(&status_args(fs, workdir, scope), MAX_GIT_STATUS_BYTES)?;
+    Some(parse_porcelain_z(workdir, &out))
+}
+
+/// `HEAD` content of `path`, capped at [`MAX_GIT_HEAD_FILE_BYTES`]. `None` for untrusted repos,
+/// untracked or oversized files, or when `git` is unavailable.
+pub fn read_head_file(
+    fs: &dyn FileSystem,
+    services: &dyn Services,
+    workdir: &Path,
+    path: &Path,
+) -> Option<Vec<u8>> {
+    if !repo_config_is_trusted(fs, workdir) {
         return None;
     }
-    let status = child.wait().ok()?;
-    if !status.success() {
-        return None;
-    }
-    Some(buf)
+    services.git(&head_blob_args(fs, workdir, path)?, MAX_GIT_HEAD_FILE_BYTES)
 }
 
 #[cfg(test)]
@@ -537,29 +594,23 @@ mod tests {
 
     #[test]
     fn discovers_worktree_gitdir_file_and_reads_branch() {
-        let base = std::env::temp_dir().join(format!("editor_git_wt_{}", std::process::id()));
-        let _ = fs::remove_dir_all(&base);
-        let real_git = base.join("real_git");
-        let wt = base.join("worktree");
-        let sub = wt.join("src");
-        fs::create_dir_all(&real_git).unwrap();
-        fs::create_dir_all(&sub).unwrap();
-        fs::write(real_git.join("HEAD"), "ref: refs/heads/dev\n").unwrap();
-        fs::write(
-            wt.join(".git"),
-            format!("gitdir: {}\n", real_git.to_string_lossy()),
-        )
-        .unwrap();
+        let fs = crate::MemoryFileSystem::new();
+        fs.add_file("/base/real_git/HEAD", b"ref: refs/heads/dev\n".to_vec());
+        fs.add_file("/base/worktree/.git", b"gitdir: /base/real_git\n".to_vec());
+        fs.add_file("/base/worktree/src/main.rs", b"".to_vec());
 
-        let repo = discover_repo(&sub).expect("should discover worktree repo");
-        assert_eq!(read_branch_label(&repo.git_dir), Some("dev".to_string()));
-        fs::write(real_git.join("MERGE_HEAD"), "0123456789abcdef\n").unwrap();
+        let repo = discover_repo(&fs, Path::new("/base/worktree/src/main.rs"))
+            .expect("should discover worktree repo");
+        assert_eq!(repo.workdir, PathBuf::from("/base/worktree"));
+        assert_eq!(read_branch_label(&fs, &repo.git_dir), Some("dev".to_string()));
+        fs.add_file("/base/real_git/MERGE_HEAD", b"0123456789abcdef\n".to_vec());
         assert_eq!(
-            read_branch_label(&repo.git_dir),
+            read_branch_label(&fs, &repo.git_dir),
             Some("dev (merge)".to_string())
         );
-
-        let _ = fs::remove_dir_all(&base);
+        // An absurdly large HEAD is ignored, not read into memory.
+        fs.add_file("/base/real_git/HEAD", vec![b'a'; MAX_GIT_META_BYTES + 1]);
+        assert_eq!(read_branch_label(&fs, &repo.git_dir), None);
     }
 
     #[test]
@@ -613,17 +664,75 @@ mod tests {
         assert!(!config_text_is_trusted("[includeIf \"gitdir:/\"]\n\tpath = x\n"));
         assert!(!config_text_is_trusted("[filter \"x\"]\n\tclean = sh -c 'touch /tmp/pwn'\n"));
         assert!(!config_text_is_trusted("[filter \"x\"]\n\tSmudge=/tmp/evil\n"));
-        assert!(config_text_is_trusted("[filter \"lfs\"]\n\tclean = git-lfs clean -- %f\n\trequired = true\n"));
+        assert!(config_text_is_trusted(
+            "[filter \"lfs\"]\n\tclean = git-lfs clean -- %f\n\tsmudge = git-lfs smudge -- %f\n\tprocess = git-lfs filter-process\n\trequired = true\n"
+        ));
+        // Regressions: a key on the header line, shell metacharacters after an LFS prefix,
+        // quoted values and malformed headers.
+        assert!(!config_text_is_trusted("[filter \"x\"] clean = evil\n"));
+        assert!(!config_text_is_trusted("[filter \"lfs\"]\n\tclean = git-lfs clean -- %f; evil\n"));
+        assert!(!config_text_is_trusted("[filter \"lfs\"]\n\tclean = \"git-lfs x ; evil\"\n"));
+        assert!(config_text_is_trusted("[filter \"lfs\"]\n\tclean = \"git-lfs clean -- %f\"\n"));
+        assert!(!config_text_is_trusted("[include\n\tpath = x\n"));
+        assert!(!config_text_is_trusted("[core] fsmonitor = x\n[Include] path = y\n"));
+        assert!(attributes_text_is_trusted("*.bin filter=lfs diff=lfs\n"));
+        assert!(!attributes_text_is_trusted("*.bin filter=lfs\n*.rs filter=evil\n"));
         assert!(HARDENING_ARGS.contains(&"core.fsmonitor=false"));
 
-        let base = std::env::temp_dir().join(format!("editor_git_sec_{}", std::process::id()));
-        let _ = fs::remove_dir_all(&base);
-        fs::create_dir_all(base.join(".git")).unwrap();
-        fs::write(base.join(".git/config"), "[core]\n\tfsmonitor = touch /tmp/pwned\n[filter \"a\"]\n\tclean = evil\n").unwrap();
-        assert!(!repo_config_is_trusted(&base));
-        assert!(query_status(&base, None).is_none());
-        assert!(read_head_file(&base, &base.join("f.txt")).is_none());
-        let _ = fs::remove_dir_all(&base);
+        let fs = crate::MemoryFileSystem::new();
+        fs.add_file(
+            "/r/.git/config",
+            b"[core]\n\tfsmonitor = touch /tmp/pwned\n[filter \"a\"]\n\tclean = evil\n".to_vec(),
+        );
+        let base = Path::new("/r");
+        assert!(!repo_config_is_trusted(&fs, base));
+        // `FakeServices::git` would answer `None` anyway; the trust check must stop us first.
+        struct PanicGit;
+        impl Services for PanicGit {
+            fn wake(&self) {}
+            fn http_get(&self, _: &str, _: usize) -> Result<Vec<u8>, String> {
+                unreachable!()
+            }
+            fn git(&self, _: &[OsString], _: usize) -> Option<Vec<u8>> {
+                panic!("git must never run for an untrusted repo")
+            }
+            fn reveal(&self, _: &Path) -> Result<(), String> {
+                unreachable!()
+            }
+            fn open_url(&self, _: &str) -> Result<(), String> {
+                unreachable!()
+            }
+        }
+        assert!(query_status(&fs, &PanicGit, base, None).is_none());
+        assert!(read_head_file(&fs, &PanicGit, base, &base.join("f.txt")).is_none());
+
+        // Invalid UTF-8 must not hide an include (it used to make the file look unreadable).
+        fs.add_file("/u/.git/config", b"[core]\n\tx = \xff\n[include]\n\tpath = ../evil\n".to_vec());
+        assert!(!repo_config_is_trusted(&fs, Path::new("/u")));
+        // A config too large to scan is untrusted.
+        let mut huge = b"[core]\n".to_vec();
+        huge.resize(MAX_GIT_META_BYTES + 10, b' ');
+        fs.add_file("/h/.git/config", huge);
+        assert!(!repo_config_is_trusted(&fs, Path::new("/h")));
+        // A plain repo is trusted.
+        fs.add_file("/ok/.git/config", b"[core]\n\tbare = false\n".to_vec());
+        assert!(repo_config_is_trusted(&fs, Path::new("/ok")));
+    }
+
+    #[test]
+    fn git_args_are_hardened_and_scoped() {
+        let fs = crate::MemoryFileSystem::new();
+        let w = Path::new("/r");
+        let args = status_args(&fs, w, Some(Path::new("/r/pkg/a")));
+        let s: Vec<_> = args.iter().map(|a| a.to_string_lossy().into_owned()).collect();
+        assert_eq!(&s[..6], ["--no-optional-locks", "-c", "core.fsmonitor=false", "-c", "core.untrackedCache=false", "-C"]);
+        assert_eq!(s[6], "/r");
+        assert_eq!(&s[s.len() - 2..], ["--", "pkg/a"]);
+        // Scope equal to or outside the workdir is never passed; `..` never reaches git.
+        assert!(!status_args(&fs, w, Some(w)).iter().any(|a| a == "--"));
+        assert_eq!(head_blob_args(&fs, w, Path::new("/r/../etc/passwd")), None);
+        let blob = head_blob_args(&fs, w, Path::new("/r/src/main.rs")).unwrap();
+        assert_eq!(blob.last().unwrap(), "HEAD:src/main.rs");
     }
 
     #[test]

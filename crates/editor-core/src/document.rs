@@ -1297,16 +1297,7 @@ impl Document {
         // Fast path 1a: Same-length APFS CoW clone + pwrite (O(changed) even on 5 GB files!).
         if can_use_delta && !in_place {
             if let Some(spans) = self.tree.same_length_changed_spans(bom_len) {
-                let parent = target.parent().unwrap_or_else(|| Path::new("."));
-                let name = target
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .unwrap_or("file");
-                let tmp = parent.join(format!(
-                    ".{name}.editor-cow-{}-{}",
-                    std::process::id(),
-                    self.generation
-                ));
+                let tmp = editor_platform::temp_sibling(target, editor_platform::TempKind::Clone);
                 if fs.clone_file(target, &tmp).is_ok() {
                     let slices: Vec<(u64, &[u8])> =
                         spans.iter().map(|(off, b)| (*off, b.as_slice())).collect();
@@ -1326,16 +1317,7 @@ impl Document {
                 }
             } else if let Some((tail_doc_off, new_doc_len)) = self.tree.tail_rewrite_start() {
                 // Fast path 1b: Length-changing edit in last <= 25% of file -> APFS clone + tail pwrite + ftruncate!
-                let parent = target.parent().unwrap_or_else(|| Path::new("."));
-                let name = target
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .unwrap_or("file");
-                let tmp = parent.join(format!(
-                    ".{name}.editor-tail-{}-{}",
-                    std::process::id(),
-                    self.generation
-                ));
+                let tmp = editor_platform::temp_sibling(target, editor_platform::TempKind::Tail);
                 if fs.clone_file(target, &tmp).is_ok() {
                     let tail_len = (new_doc_len - tail_doc_off) as usize;
                     let tail_bytes = self.read_range(tail_doc_off, tail_len);
@@ -1391,7 +1373,7 @@ impl Document {
         // Standard safe path: Atomic temp file + fsync + rename!
         let mut bytes_written = 0u64;
         let tree_ref = &mut self.tree;
-        let new_stat = fs.write_atomic(target, &mut |w| {
+        let new_stat = fs.write_atomic(target, false, &mut |w| {
             bytes_written = tree_ref.write_to(bom, w)?;
             Ok(())
         })?;

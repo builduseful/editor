@@ -10,4 +10,5 @@ path = "src/main.rs"
 
 [dependencies]
 editor-platform = { path = "../editor-platform" }
+editor-os = { path = "../editor-os" }
 editor-core = { path = "../editor-core" }

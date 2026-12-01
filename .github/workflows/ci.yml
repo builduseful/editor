@@ -81,6 +81,7 @@ jobs:
               "crates/editor-render/",
               "crates/editor-app/",
               "crates/editor-cli/",
+              "crates/editor-os/",
           )
           shared_exact = {"Cargo.toml", "Cargo.lock", ".github/workflows/ci.yml"}
 
@@ -98,6 +99,64 @@ jobs:
           print(f"windows={'true' if windows else 'false'}")
           print(f"linux={'true' if linux else 'false'}")
           PY
+
+  # Portable crates, editor-os and editor-cli must build and pass on every OS; adapters are
+  # gated to their own OS (editor-gui is a stub elsewhere).
+  test-linux:
+    needs: changes
+    if: needs.changes.outputs.linux == 'true'
+    runs-on: ubuntu-latest
+    env:
+      CARGO_INCREMENTAL: 0
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo build artifacts
+        uses: actions/cache@v4
+        with:
+          path: |
+            target/debug/deps
+            target/debug/build
+            target/debug/.fingerprint
+          key: cargo-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.toml', 'crates/**/Cargo.toml') }}-${{ github.sha }}
+          restore-keys: |
+            cargo-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.toml', 'crates/**/Cargo.toml') }}-
+            cargo-${{ runner.os }}-${{ runner.arch }}-
+
+      - name: Run workspace tests
+        run: cargo test --workspace
+
+  test-windows:
+    needs: changes
+    if: needs.changes.outputs.windows == 'true'
+    runs-on: windows-latest
+    env:
+      CARGO_INCREMENTAL: 0
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo build artifacts
+        uses: actions/cache@v4
+        with:
+          path: |
+            target/debug/deps
+            target/debug/build
+            target/debug/.fingerprint
+          key: cargo-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.toml', 'crates/**/Cargo.toml') }}-${{ github.sha }}
+          restore-keys: |
+            cargo-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.toml', 'crates/**/Cargo.toml') }}-
+            cargo-${{ runner.os }}-${{ runner.arch }}-
+
+      - name: Run workspace tests
+        run: cargo test --workspace
 
   test-and-bundle-macos:
     needs: changes

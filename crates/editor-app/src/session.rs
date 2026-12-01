@@ -17,7 +17,7 @@ use std::path::{Path, PathBuf};
 
 use editor_core::{Eol, UndoStack};
 use editor_platform::{
-    ensure_private_dir, set_private_file_permissions, sha256_bytes, sha256_hex, EntryKind, FileRev,
+    ensure_private_dir, sha256_bytes, sha256_hex, EntryKind, FileRev,
     FileSystem, FsError,
 };
 
@@ -675,9 +675,8 @@ impl DraftStore {
         let dir = Self::backups_dir(state_dir);
         ensure_private_dir(fs, &dir).map_err(|e| e.to_string())?;
         let path = dir.join(format!("d{id}_r{rev}.buf"));
-        fs.write_atomic(&path, &mut |w| w.write_all(bytes))
+        fs.write_atomic(&path, true, &mut |w| w.write_all(bytes))
             .map_err(|e| e.to_string())?;
-        set_private_file_permissions(&path);
         Ok((bytes.len(), sha256_hex(bytes)))
     }
 
@@ -739,8 +738,8 @@ impl DraftStore {
                     }
                 }
                 // Best-effort remove empty `backups/` and `state_dir` (OS refuses if non-empty).
-                let _ = std::fs::remove_dir(&dir);
-                let _ = std::fs::remove_dir(state_dir);
+                let _ = fs.remove_dir(&dir);
+                let _ = fs.remove_dir(state_dir);
             }
             return Ok(());
         }
@@ -748,9 +747,8 @@ impl DraftStore {
         ensure_private_dir(fs, state_dir).map_err(|e| e.to_string())?;
         ensure_private_dir(fs, &dir).map_err(|e| e.to_string())?;
         let encoded = self.encode();
-        fs.write_atomic(&idx, &mut |w| w.write_all(encoded.as_bytes()))
+        fs.write_atomic(&idx, true, &mut |w| w.write_all(encoded.as_bytes()))
             .map_err(|e| e.to_string())?;
-        set_private_file_permissions(&idx);
 
         if let Ok(entries) = fs.read_dir(&dir) {
             for e in entries {
@@ -926,9 +924,8 @@ impl UndoStore {
         let dir = Self::undo_dir(state_dir);
         ensure_private_dir(fs, &dir).map_err(|e| e.to_string())?;
         let path = dir.join(key);
-        fs.write_atomic(&path, &mut |w| w.write_all(&frame))
+        fs.write_atomic(&path, true, &mut |w| w.write_all(&frame))
             .map_err(|e| e.to_string())?;
-        set_private_file_permissions(&path);
         Ok(true)
     }
 
@@ -1047,8 +1044,8 @@ impl UndoStore {
             }
         }
         if fs.read_dir(&dir).is_ok_and(|v| v.is_empty()) {
-            let _ = std::fs::remove_dir(&dir);
-            let _ = std::fs::remove_dir(state_dir);
+            let _ = fs.remove_dir(&dir);
+            let _ = fs.remove_dir(state_dir);
         }
     }
 }

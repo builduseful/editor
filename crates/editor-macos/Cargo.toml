@@ -14,6 +14,7 @@ path = "src/bin/bundle_app.rs"
 
 [dependencies]
 editor-platform = { path = "../editor-platform" }
+editor-os = { path = "../editor-os" }
 editor-core = { path = "../editor-core" }
 editor-render = { path = "../editor-render" }
 editor-app = { path = "../editor-app" }

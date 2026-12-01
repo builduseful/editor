@@ -5,12 +5,13 @@ members = [
     "crates/editor-core",
     "crates/editor-render",
     "crates/editor-app",
+    "crates/editor-os",
     "crates/editor-cli",
     "crates/editor-macos",
 ]
 
 [workspace.package]
-version = "0.6.3"
+version = "0.6.4"
 edition = "2021"
 license = "LicenseRef-Proprietary"
 

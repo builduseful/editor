@@ -8,6 +8,7 @@
 //! - Streaming literal search (`search`)
 //! - 1-byte-state incremental lexical syntax highlighter (`syntax`)
 //! - Atomic + APFS-CoW document persistence (`document`)
+#![forbid(unsafe_code)]
 
 pub mod diff;
 pub mod document;

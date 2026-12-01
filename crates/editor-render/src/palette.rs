@@ -29,8 +29,8 @@ use editor_core::{
 };
 use editor_platform::{
     collect_ancestor_gitignores, is_gitignored, matches_path_filter, EntryKind, FileSystem,
-    FontStyle, GitIgnoreLayer, GlyphRasterizer, IgnoreRules, Key, MainLoopWaker, Modifiers,
-    PixelRect,
+    FontStyle, GitIgnoreLayer, GlyphRasterizer, IgnoreRules, Key, LabelStyle,
+    Modifiers, PixelRect, Services,
 };
 
 use crate::atlas::GlyphAtlas;
@@ -330,7 +330,7 @@ impl SearchSlab {
 
 struct AsyncRuntime {
     fs: Arc<dyn FileSystem>,
-    waker: MainLoopWaker,
+    waker: Arc<dyn Services>,
 }
 
 #[derive(Default)]
@@ -438,6 +438,8 @@ pub struct CommandPalette {
     pub regex: bool,
     pub regex_error: Option<String>,
     ignore_rules: IgnoreRules,
+    /// Shortcut label style of the host platform.
+    pub labels: LabelStyle,
     async_runtime: Option<AsyncRuntime>,
     root: Option<PathBuf>,
     file_cache_root: Option<PathBuf>,
@@ -517,7 +519,8 @@ impl CommandPalette {
             whole_word: false,
             regex: false,
             regex_error: None,
-            ignore_rules: IgnoreRules::for_current_os(),
+            ignore_rules: IgnoreRules::default(),
+            labels: LabelStyle::Glyphs,
             async_runtime: None,
             root: None,
             file_cache_root: None,
@@ -571,7 +574,7 @@ impl CommandPalette {
 
     /// Configure the optional async background runtime (`Arc<dyn FileSystem>` + host main-loop
     /// waker). When `None` (headless/test hosts), walks and searches run synchronously.
-    pub fn set_async_runtime(&mut self, runtime: Option<(Arc<dyn FileSystem>, MainLoopWaker)>) {
+    pub fn set_async_runtime(&mut self, runtime: Option<(Arc<dyn FileSystem>, Arc<dyn Services>)>) {
         self.async_runtime = runtime.map(|(fs, waker)| AsyncRuntime { fs, waker });
     }
 
@@ -2741,12 +2744,21 @@ impl CommandPalette {
             PixelRect::new(card.x + hairline, footer_top, card.w - hairline * 2, hairline),
             theme.border_subtle,
         );
+        let l = self.labels;
+        let ctrl = |c: char| l.chord(Key::Char(c), false, true, false, false);
+        let enter = l.key(Key::Enter);
         let hint = if self.mode == PaletteMode::Commands {
-            "↵ run  ·  ↑↓ select  ·  Esc close"
+            format!("{enter} run  ·  {} select  ·  Esc close", l.keys(&[Key::Up, Key::Down]))
         } else if show_preview {
-            "↵ open  ·  ⌃V split right  ·  ⌃X split down  ·  ⌃D/⌃U preview  ·  Esc close"
+            format!(
+                "{enter} open  ·  {} split right  ·  {} split down  ·  {}/{} preview  ·  Esc close",
+                ctrl('v'),
+                ctrl('x'),
+                ctrl('d'),
+                ctrl('u')
+            )
         } else {
-            "↵ open  ·  ⌃V split  ·  ⌃X split down  ·  Esc close"
+            format!("{enter} open  ·  {} split  ·  {} split down  ·  Esc close", ctrl('v'), ctrl('x'))
         };
         let hint_px = 10.5 * scale;
         let hm = atlas.metrics(rasterizer, FontStyle::Ui, hint_px);
@@ -2760,7 +2772,7 @@ impl CommandPalette {
         painter.draw_text_ui(
             (card.x + pad) as f32,
             hbase,
-            hint,
+            &hint,
             FontStyle::Ui,
             hint_px,
             theme.text_muted,
@@ -3114,7 +3126,7 @@ fn search_slice_sync_budgeted(
 #[allow(clippy::too_many_arguments)]
 fn spawn_search_worker(
     fs: Arc<dyn FileSystem>,
-    waker: MainLoopWaker,
+    waker: Arc<dyn Services>,
     root: PathBuf,
     files: Vec<(usize, IndexedFile)>,
     mut slab_opt: Option<SearchSlab>,
@@ -3251,7 +3263,7 @@ fn spawn_search_worker(
                                             if let Ok(mut g) = prog_ref.lock() {
                                                 g.batches.append(&mut pending_hits);
                                             }
-                                            waker_ref();
+                                            waker_ref.wake();
                                         }
                                     }
                                 }
@@ -3286,7 +3298,7 @@ fn spawn_search_worker(
                     g.timed_out = timed_out_flag.load(Ordering::Relaxed);
                     g.returned_slab = Some(slab);
                 }
-                waker();
+                waker.wake();
             } else if slab_epoch.load(Ordering::Relaxed) == my_slab_epoch {
                 if let Ok(mut stash) = slab_stash.lock() {
                     // Keep the richer partially-filled slab available for the next keystroke
@@ -4053,7 +4065,7 @@ fn walk_bfs_budgeted(
 #[allow(clippy::too_many_arguments)]
 fn spawn_index_worker(
     fs: Arc<dyn FileSystem>,
-    waker: MainLoopWaker,
+    waker: Arc<dyn Services>,
     ignore: IgnoreRules,
     mut queue: VecDeque<WalkDir>,
     mut total_seen: usize,
@@ -4092,7 +4104,7 @@ fn spawn_index_worker(
                         g.files.append(&mut batch);
                     }
                     last_flush = Instant::now();
-                    waker();
+                    waker.wake();
                 }
             }
 
@@ -4104,7 +4116,7 @@ fn spawn_index_worker(
                     g.done = true;
                     g.hit_limit = total_seen >= MAX_PROJECT_FILES;
                 }
-                waker();
+                waker.wake();
             }
         });
 }

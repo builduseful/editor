@@ -1,0 +1,8 @@
+[package]
+name = "editor-os"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+editor-platform = { path = "../editor-platform" }

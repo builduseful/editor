@@ -144,7 +144,8 @@ fn cli_ipc_open_close_and_quit_commands() {
     use std::thread;
     use std::time::Duration;
 
-    use editor_platform::ipc::{IpcCommand, IpcReply, IpcServer};
+    use editor_os::ipc::listen;
+    use editor_platform::ipc::{IpcCommand, IpcReply};
 
     let bin = env!("CARGO_BIN_EXE_editor");
     let root = std::env::temp_dir().join(format!("editor_cli_ipc_{}", std::process::id()));
@@ -172,7 +173,12 @@ fn cli_ipc_open_close_and_quit_commands() {
     assert!(String::from_utf8(out.stdout).unwrap().contains("E_NOT_RUNNING"));
 
     // 2. Start a mock IPC server mimicking a running GUI and verify `status`, `open`, `goto`, `close`, `quit --force`.
-    let server = IpcServer::bind(sock.clone(), Arc::new(|| {})).unwrap();
+    let server = match listen(sock.clone(), Arc::new(|| {})) {
+        Ok(server) => server,
+        // No IPC transport on this OS yet (Windows): nothing to test.
+        Err(e) if e.kind() == std::io::ErrorKind::Unsupported => return,
+        Err(e) => panic!("bind failed: {e}"),
+    };
     let srv_thread = thread::spawn(move || {
         let mut handled = 0;
         for _ in 0..400 {
