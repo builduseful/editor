@@ -7938,3 +7938,21 @@ fn line_based_wheel_scrolls_by_the_real_line_height() {
     assert_eq!(by_lines.viewport.scroll_top_line, 3, "three wheel lines scroll three lines");
     assert_eq!(by_lines.viewport.scroll_sub_y_px, 0.0);
 }
+
+#[test]
+fn hidden_window_schedules_no_ui_wakeups() {
+    let fs = Arc::new(MemoryFileSystem::new());
+    fs.add_file("/p/a.txt", b"hello\n".to_vec());
+    let mut app = EditorApp::new(fs, 800, 600, 1.0);
+    let mut raster = BuiltinBitmapRasterizer;
+    let mut host = HeadlessHost::new();
+    app.open_file(std::path::Path::new("/p/a.txt"), &mut host).unwrap();
+    app.handle_event(InputEvent::FocusChanged(true), &mut raster, &mut host);
+    assert!(app.next_wakeup_ms().is_some(), "a focused caret blinks");
+
+    // Even if the focus-loss event is missed, a hidden window never wakes for the UI.
+    app.handle_event(InputEvent::WindowVisible(false), &mut raster, &mut host);
+    assert_eq!(app.next_wakeup_ms(), None);
+    app.handle_event(InputEvent::WindowVisible(true), &mut raster, &mut host);
+    assert!(app.next_wakeup_ms().is_some());
+}

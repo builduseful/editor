@@ -1176,7 +1176,7 @@ pub fn main() {
         host,
         last_window_bg: None,
         armed_wakeup: None,
-            menu_commands: Vec::new(),
+        menu_commands: Vec::new(),
     };
 
     let bridge_cell = Box::new(BridgeCell {
@@ -1195,8 +1195,8 @@ pub fn main() {
         on_fs_changed: cb_fs_changed,
         on_drag: cb_drag,
         on_command: cb_command,
-            on_close_request: cb_close_request,
-            on_build_menu: cb_build_menu,
+        on_close_request: cb_close_request,
+        on_build_menu: cb_build_menu,
         on_will_terminate: cb_will_terminate,
         on_visibility: cb_visibility,
         on_wake: cb_wake,

@@ -1146,9 +1146,13 @@ static void notify_visibility(uint32_t visible) {
 void mac_close_window(void) {
     // macOS document-app convention: close/hide window while staying alive in Dock (white dot)
     // with 0.00% idle CPU, zero kernel FS wakeups, and zero retained IOSurface GPU buffers.
-    if (g_delegate) {
-        [g_delegate persistWindowGeometryNow];
-    }
+    // Called from inside a Rust callback, which must not be re-entered: report the final
+    // geometry from the main queue, ahead of the visibility change (whose flush saves it).
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (g_delegate) {
+            [g_delegate persistWindowGeometryNow];
+        }
+    });
     if (g_window) {
         [g_window orderOut:nil];
     }
@@ -1159,7 +1163,12 @@ void mac_close_window(void) {
 }
 
 void mac_request_quit(void) {
-    [NSApp terminate:nil];
+    // `terminate:` never returns and runs `applicationWillTerminate` synchronously. Requested
+    // from inside a Rust callback, that would skip the final geometry and `WillTerminate`
+    // (hot-exit backups, session, prefs), so terminate once the callback has returned.
+    dispatch_async(dispatch_get_main_queue(), ^{
+        [NSApp terminate:nil];
+    });
 }
 
 void mac_activate_app(void) {
@@ -1750,6 +1759,8 @@ int mac_run_smoke_test(MacCallbacks cb) {
                      [NSNotification notificationWithName:NSWindowDidEndLiveResizeNotification
                                                    object:g_window]];
             mac_close_window();
+            // Deliver the queued geometry and `WindowVisible(false)` to Rust.
+            [[NSRunLoop mainRunLoop] runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.05]];
             if (g_view.layer.contents != nil) {
                 fprintf(stderr, "[gui-smoke] hide: expected layer.contents == nil after close\n");
                 ok = 0;
@@ -1757,6 +1768,7 @@ int mac_run_smoke_test(MacCallbacks cb) {
         }
         if (ok && g_window) {
             [del showWindow];
+            [[NSRunLoop mainRunLoop] runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.05]];
             if (!verify_view_surface(g_view, "reopen")) ok = 0;
         }
 

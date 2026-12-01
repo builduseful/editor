@@ -4829,7 +4829,7 @@ impl EditorApp {
     pub fn next_wakeup_ms(&self) -> Option<u64> {
         // A pending preferences write is due even while unfocused.
         let prefs_due = self.prefs.flush_due_ms().filter(|_| self.has_prefs_storage());
-        if !self.window_focused {
+        if !self.window_focused || !self.window_visible {
             return prefs_due;
         }
         let now = self.now_ms;
