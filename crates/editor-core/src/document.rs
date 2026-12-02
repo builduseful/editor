@@ -1295,7 +1295,7 @@ impl Document {
         let can_use_delta = same_target && !force_overwrite && self.tree.is_file_backed();
 
         // Fast path 1a: Same-length APFS CoW clone + pwrite (O(changed) even on 5 GB files!).
-        if can_use_delta && !in_place {
+        if can_use_delta && !in_place && clone_temp_is_private(fs, target) {
             if let Some(spans) = self.tree.same_length_changed_spans(bom_len) {
                 let tmp = editor_platform::temp_sibling(target, editor_platform::TempKind::Clone);
                 if fs.clone_file(target, &tmp).is_ok() {
@@ -1483,3 +1483,18 @@ pub fn find_matching_bracket(line: &str, byte_offset: usize) -> Option<usize> {
 // Keep `Arc` imported cleanly for helper ergonomics if needed.
 #[allow(dead_code)]
 fn _assert_send_sync(_: Arc<dyn FileSystem>) {}
+
+/// The copy-on-write fast paths clone `target` to a temp sibling and then reopen that temp by
+/// path to patch it. Only take them where nobody else can swap the temp for a symlink or hard
+/// link in between (which would redirect the write into another file): a parent directory with
+/// no group/other write permission, or a sticky one (`/tmp`), where others cannot rename or
+/// remove our entries. Elsewhere the atomic save (exclusive create, write through the handle)
+/// is used instead.
+fn clone_temp_is_private(fs: &dyn FileSystem, target: &Path) -> bool {
+    const SHARED_WRITE: u32 = 0o022;
+    const STICKY: u32 = 0o1000;
+    target
+        .parent()
+        .and_then(|dir| fs.stat(dir).ok())
+        .is_some_and(|d| d.mode & SHARED_WRITE == 0 || d.mode & STICKY != 0)
+}

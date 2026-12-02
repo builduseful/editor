@@ -1473,3 +1473,96 @@ fn syntax_catch_up_never_converges_before_a_stale_frontier() {
         assert_eq!(doc.line_syntax_start_state(l), fresh.line_syntax_start_state(l), "line {l}");
     }
 }
+
+/// The copy-on-write save patches its temp clone by path, so it is only taken where nobody else
+/// can swap that temp for a link: a directory without group/other write permission, or a sticky
+/// one. In a shared directory the save falls back to the atomic rewrite (no clone at all).
+#[test]
+fn clone_saves_only_run_where_others_cannot_swap_the_temp() {
+    use editor_core::SaveMethod;
+    use editor_platform::{DirEntry, FileHandle, FileLock, FileStat, FileSystem, FsResult};
+    use std::path::Path;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    /// Memory file system whose directories report `dir_mode` and which can clone files.
+    struct ModeFs {
+        inner: MemoryFileSystem,
+        dir_mode: u32,
+        clones: AtomicUsize,
+    }
+    impl FileSystem for ModeFs {
+        fn open_read(&self, p: &Path) -> FsResult<Arc<dyn FileHandle>> {
+            self.inner.open_read(p)
+        }
+        fn read_prefix_into(&self, p: &Path, max: usize, out: &mut Vec<u8>) -> FsResult<Option<u64>> {
+            self.inner.read_prefix_into(p, max, out)
+        }
+        fn stat(&self, p: &Path) -> FsResult<FileStat> {
+            let mut s = self.inner.stat(p)?;
+            if s.is_dir {
+                s.mode = self.dir_mode;
+            }
+            Ok(s)
+        }
+        fn canonicalize(&self, p: &Path) -> FsResult<PathBuf> {
+            self.inner.canonicalize(p)
+        }
+        fn read_dir(&self, p: &Path) -> FsResult<Vec<DirEntry>> {
+            self.inner.read_dir(p)
+        }
+        fn write_atomic(
+            &self,
+            p: &Path,
+            private: bool,
+            f: &mut dyn FnMut(&mut dyn std::io::Write) -> std::io::Result<()>,
+        ) -> FsResult<FileStat> {
+            self.inner.write_atomic(p, private, f)
+        }
+        fn write_in_place(&self, p: &Path, r: &[(u64, &[u8])], n: Option<u64>) -> FsResult<FileStat> {
+            self.inner.write_in_place(p, r, n)
+        }
+        fn clone_file(&self, src: &Path, dst: &Path) -> FsResult<()> {
+            self.clones.fetch_add(1, Ordering::SeqCst);
+            let mut data = Vec::new();
+            self.inner.read_prefix_into(src, usize::MAX, &mut data)?;
+            self.inner.write_atomic(dst, false, &mut |w| w.write_all(&data))?;
+            Ok(())
+        }
+        fn create_dir(&self, p: &Path, private: bool) -> FsResult<()> {
+            self.inner.create_dir(p, private)
+        }
+        fn rename(&self, a: &Path, b: &Path) -> FsResult<()> {
+            self.inner.rename(a, b)
+        }
+        fn remove_file(&self, p: &Path) -> FsResult<()> {
+            self.inner.remove_file(p)
+        }
+        fn remove_dir(&self, p: &Path) -> FsResult<()> {
+            self.inner.remove_dir(p)
+        }
+        fn remove_dir_all(&self, p: &Path) -> FsResult<()> {
+            self.inner.remove_dir_all(p)
+        }
+        fn lock_file(&self, p: &Path) -> FsResult<FileLock> {
+            self.inner.lock_file(p)
+        }
+    }
+
+    for (dir_mode, expect_clone) in [(0o700, true), (0o755, true), (0o1777, true), (0o775, false), (0o777, false)] {
+        let fs = ModeFs { inner: MemoryFileSystem::new(), dir_mode, clones: AtomicUsize::new(0) };
+        fs.inner.add_dir("/w");
+        let p = PathBuf::from("/w/f.txt");
+        fs.inner.add_file(&p, b"alpha beta gamma\n".to_vec());
+        let mut doc = Document::open(&fs, &p).unwrap();
+        // Same-length edit: the clone + patch fast path applies when allowed.
+        assert_eq!(doc.replace_all("beta", "BETA", SearchOptions::default(), 1), 1);
+        let report = doc.save(&fs, None, false).unwrap();
+        let cloned = fs.clones.load(Ordering::SeqCst) > 0;
+        assert_eq!(cloned, expect_clone, "dir mode {dir_mode:o}");
+        assert_eq!(report.method == SaveMethod::ClonePwrite, expect_clone, "dir mode {dir_mode:o}");
+        let mut saved = Vec::new();
+        fs.inner.read_prefix_into(&p, 1024, &mut saved).unwrap();
+        assert_eq!(saved, b"alpha BETA gamma\n", "dir mode {dir_mode:o}");
+    }
+}
