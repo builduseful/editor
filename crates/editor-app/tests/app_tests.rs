@@ -1877,7 +1877,7 @@ fn remembers_last_opened_folder_across_restarts_and_handles_missing_dir() {
         &mut raster,
         &mut host,
     );
-    assert_eq!(app1.pref("LastFolder"), Some("/workspace/project_b/sub"));
+    assert_eq!(app1.pref("LastFolder").map(Path::new), Some(Path::new("/workspace/project_b/sub")));
     app1.handle_will_terminate(&mut host);
 
     // 3. Launching a fresh EditorApp restores the exact last opened folder cleanly!
@@ -5769,7 +5769,7 @@ fn context_menu_on_tabs_pane_headers_sidebar_empty_and_command_palette() {
     assert!(app.context_menu.is_open());
     assert_eq!(app.active_buf_id, buf_a);
     click_menu_label(&mut app, "Copy Path", &mut raster, &mut host);
-    assert_eq!(host.clipboard_get().as_deref(), Some("/proj/src/b.rs"));
+    assert_eq!(host.clipboard_get().map(PathBuf::from), Some(PathBuf::from("/proj/src/b.rs")));
     assert_eq!(app.active_buf_id, buf_a);
 
     // 5. External file tab (`/external/c.rs`): omits "Copy Relative Path".
