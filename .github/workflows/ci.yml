@@ -128,7 +128,7 @@ jobs:
             cargo-${{ runner.os }}-${{ runner.arch }}-
 
       - name: Run workspace tests
-        run: cargo test --workspace
+        run: cargo test --workspace --no-fail-fast
 
   test-windows:
     needs: changes
@@ -156,7 +156,7 @@ jobs:
             cargo-${{ runner.os }}-${{ runner.arch }}-
 
       - name: Run workspace tests
-        run: cargo test --workspace
+        run: cargo test --workspace --no-fail-fast
 
   test-and-bundle-macos:
     needs: changes
@@ -187,7 +187,7 @@ jobs:
             cargo-${{ runner.os }}-${{ runner.arch }}-
 
       - name: Run workspace tests
-        run: cargo test --workspace
+        run: cargo test --workspace --no-fail-fast
 
       - name: Build release binaries and package Editor.app
         run: |

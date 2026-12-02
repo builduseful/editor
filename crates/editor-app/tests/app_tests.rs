@@ -419,7 +419,7 @@ fn ipc_full_ui_inspection_and_control() {
     );
     assert!(activate && !quit);
     let IpcReply::Json(status) = reply else { panic!("expected json status") };
-    assert!(status.contains("\"path\":\"/repo/demo.rs\""));
+    assert!(status.contains(&format!("\"path\":\"{}\"", json_path(fs.as_ref(), "/repo/demo.rs"))));
     assert!(status.contains("\"dirty\":false"));
 
     // Jump to line 2 col 3, insert text, verify dirty & cursor in status JSON!
@@ -519,8 +519,8 @@ fn split_panes_independent_editing_and_ipc() {
     assert!(app.is_split());
     assert!(s.contains("\"split\":true"));
     assert!(s.contains("\"active_pane\":1"));
-    assert!(s.contains("/repo/left.rs"));
-    assert!(s.contains("/repo/right.rs"));
+    assert!(s.contains(&json_path(fs.as_ref(), "/repo/left.rs")));
+    assert!(s.contains(&json_path(fs.as_ref(), "/repo/right.rs")));
 
     // Edit in active right pane without touching left pane.
     app.execute_ipc(
@@ -1869,7 +1869,7 @@ fn remembers_last_opened_folder_across_restarts_and_handles_missing_dir() {
     app1.open_path_or_dir(&PathBuf::from("/workspace/project_a"), &mut host)
         .unwrap();
     assert_eq!(app1.sidebar.root(), Some(Path::new("/workspace/project_a")));
-    assert_eq!(app1.pref("LastFolder"), Some("/workspace/project_a"));
+    assert_eq!(app1.pref("LastFolder").map(Path::new), Some(Path::new("/workspace/project_a")));
 
     // 2. Switching folder via IPC `OpenFolder` updates `LastFolder` immediately.
     let _ = app1.execute_ipc(
@@ -3089,7 +3089,7 @@ fn sidebar_file_operations_create_rename_delete_and_context_menu() {
         &mut host,
     );
     assert!(!app.context_menu.is_open());
-    assert_eq!(host.clipboard_get().as_deref(), Some("/proj/main.rs"));
+    assert_eq!(host.clipboard_get().map(PathBuf::from), Some(PathBuf::from("/proj/main.rs")));
 
     // Right-click again and click "Copy Relative Path".
     app.handle_event(
@@ -4546,16 +4546,11 @@ fn monorepo_subfolder_and_nested_repo_gitignore_isolation() {
         &mut raster,
         &mut host,
     );
-    let indexed: Vec<String> = app
-        .palette
-        .items
-        .iter()
-        .map(|it| it.path.to_string_lossy().to_string())
-        .collect();
-    assert!(indexed.iter().any(|p| p.ends_with("/src/main.rs")));
-    assert!(indexed.iter().any(|p| p.ends_with("/root_only.txt")));
+    let indexed: Vec<PathBuf> = app.palette.items.iter().map(|it| it.path.clone()).collect();
+    assert!(indexed.iter().any(|p| p.ends_with("src/main.rs")));
+    assert!(indexed.iter().any(|p| p.ends_with("root_only.txt")));
     assert!(!indexed.iter().any(|p| p.ends_with("app.log")));
-    assert!(!indexed.iter().any(|p| p.contains("gen/auto.rs")));
+    assert!(!indexed.iter().any(|p| p.ends_with("gen/auto.rs")));
 
     // 2. Navigate up to `/mono` via sidebar `navigate_to`: root `.gitignore` re-keys cleanly,
     // and expanding nested repo `/mono/vendor/inner` resets outer `.gitignore` rules!
@@ -4634,8 +4629,8 @@ fn nested_repos_and_multi_repo_workspace_track_active_file_branch() {
 
     app.open_folder(&sub_pkg, &mut host);
     app.open_file(&sub_pkg.join("mod.rs"), &mut host).unwrap();
-    let expected_git_dir = std::fs::canonicalize(outer.join(".git")).unwrap();
-    assert_eq!(host.watched, vec![sub_pkg.canonicalize().unwrap(), expected_git_dir.clone()]);
+    let expected_git_dir = real_path(&outer.join(".git"));
+    assert_eq!(host.watched, vec![real_path(&sub_pkg), expected_git_dir.clone()]);
 
     // Simulate external `git checkout` writing `.git/HEAD` -> live FsChanged updates branch immediately!
     std::fs::write(outer.join(".git/HEAD"), "ref: refs/heads/release/0.3\n").unwrap();
@@ -5427,7 +5422,7 @@ fn persisted_undo_redo_survives_restart_across_save_drafts_external_changes_and_
         assert_eq!(app.doc.to_string_lossy(), "// b1\nfn b() {}\n");
 
         // Close clean `a.rs` with `⌘W` -> immediately deletes its `.undo` file!
-        let a_key = editor_app::UndoStore::key_for_path(Path::new("/uproj/a.rs"));
+        let a_key = editor_app::UndoStore::key_for_path(&fs.canonicalize(Path::new("/uproj/a.rs")).unwrap());
         assert!(fs.stat(&editor_app::UndoStore::undo_dir(&state_dir).join(&a_key)).is_ok());
         app.open_file(Path::new("/uproj/a.rs"), &mut host).unwrap();
         app.handle_event(
@@ -5510,7 +5505,7 @@ fn external_agent_edit_preserves_utf8_cursor_scroll_language_syncs_splits_and_cl
     app.set_active_language("json", &mut host).unwrap();
     app.doc.edit(0, 0, "// edit\n", 1, false).unwrap();
     app.handle_event(InputEvent::Command(AppCommand::Save), &mut raster, &mut host);
-    let notes_undo_key = editor_app::UndoStore::key_for_path(Path::new("/ext/notes.txt"));
+    let notes_undo_key = editor_app::UndoStore::key_for_path(&fs.canonicalize(Path::new("/ext/notes.txt")).unwrap());
     assert!(fs.stat(&editor_app::UndoStore::undo_dir(&state_dir).join(&notes_undo_key)).is_ok());
 
     // Position deep in notes.txt with a selection and scroll offset.
@@ -5683,7 +5678,7 @@ fn context_menu_on_tabs_pane_headers_sidebar_empty_and_command_palette() {
         ]
     );
     click_menu_label(&mut app, "Copy Relative Path", &mut raster, &mut host);
-    assert_eq!(host.clipboard_get().as_deref(), Some("src/a.rs"));
+    assert_eq!(host.clipboard_get().map(PathBuf::from), Some(Path::new("src").join("a.rs")));
     assert_eq!(app.active_buf_id, buf_b);
 
     // 2. Keyboard navigation (`Down` + `Enter`) activates first item ("Reveal in File Explorer").
@@ -5975,7 +5970,7 @@ fn real_disk_hot_exit_permissions_rename_undo_rekey_and_sibling_pane_save_sync()
 
         // Undo history is private on real disk (owner-only where the OS has permission bits).
         let undo_dir = editor_app::UndoStore::undo_dir(&state_dir);
-        let canonical_notes = std::fs::canonicalize(&notes_path).unwrap();
+        let canonical_notes = real_path(&notes_path);
         let old_key = editor_app::UndoStore::key_for_path(&canonical_notes);
         let old_undo_file = undo_dir.join(&old_key);
         assert!(old_undo_file.exists(), "undo file must exist on real disk after save");
@@ -6004,7 +5999,7 @@ fn real_disk_hot_exit_permissions_rename_undo_rekey_and_sibling_pane_save_sync()
             &mut raster,
             &mut host,
         );
-        let canonical_renamed = std::fs::canonicalize(&renamed_path).unwrap();
+        let canonical_renamed = real_path(&renamed_path);
         assert_eq!(app.doc.path(), Some(canonical_renamed.as_path()));
         assert_eq!(
             app.doc.language().id(),
@@ -6026,7 +6021,7 @@ fn real_disk_hot_exit_permissions_rename_undo_rekey_and_sibling_pane_save_sync()
         app2.set_host_info(state_info.clone());
         app2.load_preferences();
         app2.open_folder(&proj, &mut host);
-        let canonical_renamed = std::fs::canonicalize(&renamed_path).unwrap();
+        let canonical_renamed = real_path(&renamed_path);
         assert_eq!(app2.doc.path(), Some(canonical_renamed.as_path()));
         assert!(app2.doc.can_undo(), "re-keyed undo history must survive restart after rename");
         app2.handle_event(
@@ -7952,7 +7947,7 @@ fn undoing_a_sidebar_delete_restores_owner_only_files_owner_only() {
     let base = std::env::temp_dir().join(format!("editor_undo_delete_mode_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&base);
     std::fs::create_dir_all(&base).unwrap();
-    let base = std::fs::canonicalize(&base).unwrap();
+    let base = real_path(&base);
     let fs = Arc::new(StdFileSystem);
     let secret = base.join(".netrc");
     let plain = base.join("notes.txt");
@@ -7992,4 +7987,15 @@ fn undoing_a_sidebar_delete_restores_owner_only_files_owner_only() {
         }
     }
     let _ = std::fs::remove_dir_all(&base);
+}
+
+/// The real file system's canonical form of `p` (Windows: no `\\?\` prefix, `\` separators).
+fn real_path(p: &std::path::Path) -> PathBuf {
+    use editor_platform::FileSystem;
+    editor_os::StdFileSystem.canonicalize(p).unwrap()
+}
+
+/// `p` as it appears inside a JSON string (backslashes escaped on Windows).
+fn json_path(fs: &dyn editor_platform::FileSystem, p: &str) -> String {
+    fs.canonicalize(std::path::Path::new(p)).unwrap().to_string_lossy().replace('\\', "\\\\")
 }
