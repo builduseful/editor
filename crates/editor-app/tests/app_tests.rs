@@ -7805,7 +7805,7 @@ fn conventions_drive_shortcuts_and_labels_on_every_os() {
 }
 
 #[test]
-fn prefs_import_legacy_settings_once_and_batch_writes() {
+fn prefs_start_fresh_batch_their_writes_and_load_back() {
     let fs = Arc::new(MemoryFileSystem::new());
     let mut raster = BuiltinBitmapRasterizer;
     let mut host = HeadlessHost::new();
@@ -7813,25 +7813,16 @@ fn prefs_import_legacy_settings_once_and_batch_writes() {
         state_dir: Some(PathBuf::from("/state")),
         ..Default::default()
     };
-    let legacy = || -> editor_app::PrefsImport {
-        Box::new(|keys: &[&str]| {
-            assert!(keys.contains(&"Theme"));
-            vec![
-                ("Theme".to_string(), "dark".to_string()),
-                ("NotOurs".to_string(), "x".to_string()),
-            ]
-        })
-    };
 
-    // 1. First run (no prefs file): legacy settings are imported, unknown keys dropped.
+    // 1. First run: no prefs file, defaults apply and nothing is written until a change.
     let mut app = EditorApp::new(fs.clone(), 800, 600, 1.0);
     app.set_host_info(info.clone());
-    app.set_prefs_import(Some(legacy()));
     app.load_preferences();
-    assert_eq!(app.theme_pref, ThemePreference::Dark);
-    assert_eq!(app.pref("NotOurs"), None);
+    assert_eq!(app.theme_pref, ThemePreference::System);
+    assert_eq!(app.next_wakeup_ms().filter(|&t| t >= editor_platform::PREFS_FLUSH_DELAY_MS), None);
 
-    // 2. The import is written in a batch ~1 s later (following the app's own wakeups).
+    // 2. A change is written in one batch ~1 s later (following the app's own wakeups).
+    app.set_pref("Theme", "dark");
     let flush_at = editor_platform::PREFS_FLUSH_DELAY_MS;
     while let Some(t) = app.next_wakeup_ms().filter(|&t| t <= flush_at) {
         host.now_ms = t;
@@ -7846,19 +7837,15 @@ fn prefs_import_legacy_settings_once_and_batch_writes() {
         &mut saved,
     )
     .unwrap();
-    let saved = String::from_utf8(saved).unwrap();
-    assert!(saved.contains("Theme\tdark"));
+    assert!(String::from_utf8(saved).unwrap().contains("Theme\tdark"));
     app.handle_event(InputEvent::FocusChanged(false), &mut raster, &mut host);
     assert_eq!(app.next_wakeup_ms(), None, "nothing left to write");
 
-    // 3. Once a prefs file exists, legacy settings are never imported over it.
-    app.set_pref("Theme", "light");
-    app.flush_prefs();
+    // 3. The next launch reads it back.
     let mut app2 = EditorApp::new(fs, 800, 600, 1.0);
     app2.set_host_info(info);
-    app2.set_prefs_import(Some(legacy()));
     app2.load_preferences();
-    assert_eq!(app2.theme_pref, ThemePreference::Light);
+    assert_eq!(app2.theme_pref, ThemePreference::Dark);
 }
 
 #[test]

@@ -2,7 +2,8 @@ use std::path::{Path, PathBuf};
 
 use crate::input::CursorShape;
 
-/// Minimal host-window operations requested by the portable application controller.
+/// Main-thread operations the portable app asks of the window host. Every adapter implements
+/// all of them except `now_ms`; `HeadlessHost` is the test and snapshot implementation.
 pub trait PlatformHost {
     fn set_title(&mut self, title: &str);
     fn set_cursor(&mut self, cursor: CursorShape);
@@ -12,22 +13,23 @@ pub trait PlatformHost {
     fn request_redraw(&mut self);
     fn request_quit(&mut self);
     /// Bring the window (and app) to the front, re-showing it if it was closed or hidden.
-    fn show_window(&mut self) {}
+    fn show_window(&mut self);
+    /// Hide the window but keep running (only called where
+    /// `Conventions::keep_running_without_window`; elsewhere the app quits instead).
+    fn hide_window(&mut self);
+    /// Plain-text contents of the system clipboard.
+    fn clipboard_get(&self) -> Option<String>;
+    fn clipboard_set(&mut self, text: &str);
+    /// Watch `roots` recursively with the OS's event-driven watcher; changes arrive as
+    /// `InputEvent::FsChanged`. Replaces the previous set; empty stops watching. Watchers may
+    /// over-report; those without native recursion can use `skip` to prune ignored folders.
+    fn watch(&mut self, roots: &[PathBuf], skip: &crate::IgnoreRules);
     /// Monotonic milliseconds (deadlines from `EditorApp::next_wakeup_ms` use this clock).
+    /// The default suits every OS; `HeadlessHost` overrides it with a settable test clock.
     fn now_ms(&self) -> u64 {
         static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
         START.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64
     }
-    /// Plain-text contents of the system clipboard.
-    fn clipboard_get(&self) -> Option<String>;
-    fn clipboard_set(&mut self, text: &str);
-    /// Hide the window but keep running (only called where
-    /// `Conventions::keep_running_without_window`; elsewhere the app quits instead).
-    fn hide_window(&mut self) {}
-    /// Watch `roots` recursively with the OS's event-driven watcher; changes arrive as
-    /// `InputEvent::FsChanged`. Replaces the previous set; empty stops watching. Watchers may
-    /// over-report; those without native recursion can use `skip` to prune ignored folders.
-    fn watch(&mut self, _roots: &[PathBuf], _skip: &crate::IgnoreRules) {}
 }
 
 /// Strict allowlist check for external URLs opened via `Services::open_url`.

@@ -274,18 +274,6 @@ void mac_free_cstr(char* p) {
     if (p) free(p);
 }
 
-char* mac_pref_get(const char* key) {
-    if (!key) return NULL;
-    @autoreleasepool {
-        NSString* k = [NSString stringWithUTF8String:key];
-        if (!k) return NULL;
-        NSString* v = [[NSUserDefaults standardUserDefaults] stringForKey:k];
-        if (!v) return NULL;
-        const char* utf8 = [v UTF8String];
-        return utf8 ? strdup(utf8) : NULL;
-    }
-}
-
 char* mac_open_file_dialog(int choose_dir) {
     @autoreleasepool {
         NSOpenPanel* panel = [NSOpenPanel openPanel];

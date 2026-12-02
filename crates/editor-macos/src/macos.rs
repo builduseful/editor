@@ -130,7 +130,6 @@ extern "C" {
     fn mac_clipboard_get() -> *mut c_char;
     fn mac_clipboard_set(utf8: *const u8, len: usize);
     fn mac_free_cstr(ptr: *mut c_char);
-    fn mac_pref_get(key: *const c_char) -> *mut c_char;
     fn mac_open_file_dialog(choose_dir: c_int) -> *mut c_char;
     fn mac_save_file_dialog(default_name: *const c_char) -> *mut c_char;
     fn mac_set_title(title: *const c_char);
@@ -234,24 +233,6 @@ impl GlyphRasterizer for MacGlyphRasterizer {
 // ============================================================================
 
 struct MacHost;
-
-/// Settings stored in `NSUserDefaults` by versions before the portable prefs file; read once
-/// on first launch of a version that has none.
-fn legacy_prefs(keys: &[&str]) -> Vec<(String, String)> {
-    let read = |key: &str| {
-        let k = CString::new(key).ok()?;
-        let ptr = unsafe { mac_pref_get(k.as_ptr()) };
-        if ptr.is_null() {
-            return None;
-        }
-        let s = unsafe { CStr::from_ptr(ptr) }.to_string_lossy().into_owned();
-        unsafe { mac_free_cstr(ptr) };
-        Some(s)
-    };
-    keys.iter()
-        .filter_map(|k| read(k).map(|v| (k.to_string(), v)))
-        .collect()
-}
 
 impl PlatformHost for MacHost {
     fn set_title(&mut self, title: &str) {
@@ -1166,7 +1147,6 @@ pub fn main() {
         fs,
         info: editor_os::host_info(),
         services: Some(editor_os::services(|| unsafe { mac_wake_main_loop() })),
-        import_prefs: Some(Box::new(legacy_prefs)),
         ipc,
     };
     let app = EditorApp::launch(env, &cfg, &mut host);

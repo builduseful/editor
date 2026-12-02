@@ -8,7 +8,7 @@ single source of truth for `editor`, `editor-gui`, `Editor.app`, and GitHub Rele
 
 ### Changed
 - **Menu shortcuts come from the keymap:** the menu bar and every shortcut label are generated from the one shortcut table, so they always show the keys that actually run each command.
-- **Settings live in one small file** in the editor's private state folder, written in batches (about a second after the last change, and when the window loses focus, hides or quits). Settings from earlier versions are imported once on first launch.
+- **Settings live in one small file** in the editor's private state folder, written in batches (about a second after the last change, and when the window loses focus, hides or quits). Settings from earlier versions are not carried over: this version starts with the defaults.
 - **Mouse wheels scroll by the real line height** of the document instead of a fixed 18 points.
 - Choosing a menu command while the window is closed or hidden brings the window back (except Quit, Check for Updates and theme changes).
 

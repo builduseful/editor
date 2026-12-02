@@ -43,7 +43,7 @@ pub use input::{
 pub use raster::{
     BuiltinBitmapRasterizer, FontMetrics, FontStyle, GlyphFormat, GlyphRasterizer, RasterizedGlyph,
 };
-pub use prefs::{Prefs, PrefsLoad, PREFS_FLUSH_DELAY_MS};
+pub use prefs::{Prefs, PREFS_FLUSH_DELAY_MS};
 pub use services::{FakeServices, FakeServicesLog, Services, UpdateTarget};
 pub use surface::{DirtyRegion, Framebuffer, PixelRect, SurfaceMut};
 pub use temp_names::{is_editor_temp, lock_path, temp_sibling, TempKind};

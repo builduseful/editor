@@ -3,7 +3,7 @@
 //! marks the map dirty, and the app flushes ~1 s after the last change and on focus loss,
 //! hide and exit.
 
-use crate::fs::{ensure_private_dir, FileSystem, FsError};
+use crate::fs::{ensure_private_dir, FileSystem};
 use crate::ipc::{escape_field, unescape_field};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -22,16 +22,6 @@ pub struct Prefs {
     values: BTreeMap<String, String>,
     /// When the next write is due (`None` = nothing to write).
     flush_at_ms: Option<u64>,
-}
-
-/// Outcome of reading the prefs file.
-#[derive(Debug, PartialEq, Eq)]
-pub enum PrefsLoad {
-    Loaded(Prefs),
-    /// No file yet (first run): callers may import legacy settings.
-    Missing,
-    /// Present but unreadable or oversized: start empty, never import over it.
-    Unreadable,
 }
 
 fn valid_key(key: &str) -> bool {
@@ -98,15 +88,14 @@ impl Prefs {
         }
     }
 
-    pub fn load(fs: &dyn FileSystem, state_dir: &Path) -> PrefsLoad {
+    /// The saved preferences; empty when the file is missing, oversized or not UTF-8.
+    pub fn load(fs: &dyn FileSystem, state_dir: &Path) -> Self {
         let mut buf = Vec::new();
         match fs.read_prefix_into(&Self::path(state_dir), MAX_PREFS_BYTES + 1, &mut buf) {
-            Err(FsError::NotFound(_)) => PrefsLoad::Missing,
-            Ok(Some(_)) if buf.len() <= MAX_PREFS_BYTES => match std::str::from_utf8(&buf) {
-                Ok(text) => PrefsLoad::Loaded(Self::decode(text)),
-                Err(_) => PrefsLoad::Unreadable,
-            },
-            _ => PrefsLoad::Unreadable,
+            Ok(Some(_)) if buf.len() <= MAX_PREFS_BYTES => {
+                std::str::from_utf8(&buf).map(Self::decode).unwrap_or_default()
+            }
+            _ => Self::default(),
         }
     }
 
@@ -139,7 +128,7 @@ mod tests {
     fn round_trips_any_value_and_batches_writes() {
         let fs = MemoryFileSystem::new();
         let dir = Path::new("/state");
-        assert_eq!(Prefs::load(&fs, dir), PrefsLoad::Missing);
+        assert_eq!(Prefs::load(&fs, dir), Prefs::default());
 
         let mut p = Prefs::default();
         p.set("Theme", "dark", 100);
@@ -153,9 +142,7 @@ mod tests {
         p.set("Theme", "dark", 2_000);
         assert!(!p.is_dirty());
 
-        let PrefsLoad::Loaded(back) = Prefs::load(&fs, dir) else {
-            panic!("prefs must load back");
-        };
+        let back = Prefs::load(&fs, dir);
         assert_eq!(back.get("Theme"), Some("dark"));
         assert_eq!(back.get("FolderSessions"), Some("a\tb\nc\\d"));
         assert_eq!(back.get("bad key"), None);
@@ -167,6 +154,6 @@ mod tests {
         assert_eq!(Prefs::decode("something else\nTheme\tdark\n"), Prefs::default());
         let fs = MemoryFileSystem::new();
         fs.add_file("/s/prefs", vec![0xff, 0xfe]);
-        assert_eq!(Prefs::load(&fs, Path::new("/s")), PrefsLoad::Unreadable);
+        assert_eq!(Prefs::load(&fs, Path::new("/s")), Prefs::default());
     }
 }

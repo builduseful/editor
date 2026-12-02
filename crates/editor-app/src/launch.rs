@@ -222,8 +222,6 @@ pub struct Env {
     pub fs: Arc<dyn FileSystem>,
     pub info: HostInfo,
     pub services: Option<Arc<dyn Services>>,
-    /// Settings written by an earlier version, imported once if no prefs file exists yet.
-    pub import_prefs: Option<crate::PrefsImport>,
     /// Commands from local clients (`editor_os::ipc::claim_or_forward`).
     pub ipc: Option<editor_platform::ipc::IpcInbox>,
 }
@@ -236,7 +234,6 @@ impl EditorApp {
         let mut app = EditorApp::new_zero_copy(env.fs, w * 2, h * 2, 2.0);
         app.set_host_info(env.info);
         app.set_services(env.services);
-        app.set_prefs_import(env.import_prefs);
         app.set_ipc_inbox(env.ipc);
         app.launch_size = cfg.size_explicit.then_some(cfg.size);
         app.load_preferences();

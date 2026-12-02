@@ -30,7 +30,7 @@ use editor_core::{
 };
 use editor_platform::{
     display_path_string, is_safe_external_url, AppCommand, ConfirmChoice, Conventions,
-    CursorShape, DragPhase, FileSystem, HostInfo, IgnoreRules, Prefs, PrefsLoad, Services,
+    CursorShape, DragPhase, FileSystem, HostInfo, IgnoreRules, Prefs, Services,
     UpdateTarget, FontStyle, Framebuffer, GlyphRasterizer, InputEvent, Key, Modifiers,
     MouseButton, PixelRect, PlatformHost, SurfaceMut, SystemTheme, ThemePreference,
 };
@@ -253,7 +253,7 @@ const MAX_EVICTED_VIEWS_RAM: usize = 32;
 /// so the host can pause the 530 ms blink timer -> 0.00% idle CPU & single-surface RAM.
 pub const CARET_BLINK_IDLE_MS: u64 = 10_000;
 
-/// Every preference key, in one place (also the list offered to `PrefsImport`).
+/// Every preference key, in one place (`set_pref` rejects any other in debug builds).
 pub const PREF_KEYS: &[&str] = &[
     "AutoCheckUpdates",
     "AutoPairs",
@@ -268,7 +268,6 @@ pub const PREF_KEYS: &[&str] = &[
     "SyntaxDarkOverrides",
     "SyntaxExtMap",
     "SyntaxLightOverrides",
-    "SyntaxStyle",
     "SyntaxTheme",
     "Theme",
     "VimMode",
@@ -277,8 +276,6 @@ pub const PREF_KEYS: &[&str] = &[
     editor_platform::WINDOW_GEOMETRY_PREF_KEY,
 ];
 
-/// Reads legacy settings for the given keys (e.g. from the OS defaults store).
-pub type PrefsImport = Box<dyn FnOnce(&[&str]) -> Vec<(String, String)>>;
 /// Caret blink half-period.
 const CARET_BLINK_INTERVAL_MS: u64 = 530;
 
@@ -333,7 +330,6 @@ pub struct EditorApp {
     /// Persistent preferences (`<state_dir>/prefs`; memory only without a state dir).
     prefs: Prefs,
     /// First-run import of settings stored by an earlier version (see `Env::import_prefs`).
-    prefs_import: Option<PrefsImport>,
     /// Window size requested on the command line (overrides the saved geometry).
     pub launch_size: Option<(u32, u32)>,
     /// `false` while hidden, minimized or closed (`InputEvent::WindowVisible`).
@@ -526,7 +522,6 @@ impl EditorApp {
             conv: Conventions::default(),
             services: None,
             prefs: Prefs::default(),
-            prefs_import: None,
             launch_size: None,
             window_visible: true,
             watched_roots: Vec::new(),
@@ -700,11 +695,6 @@ impl EditorApp {
         )
     }
 
-    /// Settings from an earlier version, imported once when no prefs file exists yet.
-    pub fn set_prefs_import(&mut self, import: Option<PrefsImport>) {
-        self.prefs_import = import;
-    }
-
     /// Attach OS services (git, updates, reveal, open-URL, main-loop wake).
     pub fn set_services(&mut self, services: Option<Arc<dyn Services>>) {
         self.services = services;
@@ -729,22 +719,10 @@ impl EditorApp {
         self.mark_dirty();
     }
 
-    /// Read `<state_dir>/prefs` (importing legacy settings on first run) and apply it.
+    /// Read `<state_dir>/prefs` and apply it.
     pub fn load_preferences(&mut self) {
         if let Some(sd) = self.host_info.state_dir.clone() {
-            match Prefs::load(self.fs.as_ref(), &sd) {
-                PrefsLoad::Loaded(p) => self.prefs = p,
-                PrefsLoad::Missing => {
-                    if let Some(import) = self.prefs_import.take() {
-                        for (k, v) in import(PREF_KEYS) {
-                            if PREF_KEYS.contains(&k.as_str()) {
-                                self.prefs.set(&k, &v, self.now_ms);
-                            }
-                        }
-                    }
-                }
-                PrefsLoad::Unreadable => {}
-            }
+            self.prefs = Prefs::load(self.fs.as_ref(), &sd);
         }
         if let Some(w) = self.pref_string("SidebarWidth").and_then(|s| s.parse::<f32>().ok()) {
             self.sidebar.set_width_pt(w);
@@ -826,7 +804,6 @@ impl EditorApp {
         }
         if let Some(preset) = self
             .pref_string("SyntaxTheme")
-            .or_else(|| self.pref_string("SyntaxStyle"))
             .and_then(|s| SyntaxThemePreset::parse(&s))
         {
             self.syntax_theme.preset = preset;
