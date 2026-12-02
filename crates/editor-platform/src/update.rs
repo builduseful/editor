@@ -64,8 +64,8 @@ pub fn should_auto_check(auto_enabled: bool, last_check_secs: u64, now_secs: u64
 }
 
 /// Strict URL allowlist for manifest downloads and release assets:
-/// HTTPS only, no credentials/whitespace/control chars, host must be `github.com`
-/// or a subdomain of `githubusercontent.com`.
+/// HTTPS only, no credentials/whitespace/control chars, host must be `github.com` or one of
+/// GitHub's release-asset hosts (not user-content hosts such as `raw.githubusercontent.com`).
 pub fn validate_release_url(url: &str) -> Result<(), String> {
     if url.is_empty() || url.len() > 2048 {
         return Err("invalid release URL length".to_string());
@@ -90,7 +90,10 @@ pub fn validate_release_url(url: &str) -> Result<(), String> {
     {
         return Err("release URL has an invalid host".to_string());
     }
-    let allowed = host == "github.com" || host.ends_with(".githubusercontent.com");
+    let allowed = matches!(
+        host.as_str(),
+        "github.com" | "objects.githubusercontent.com" | "release-assets.githubusercontent.com"
+    );
     if !allowed {
         return Err(format!("disallowed release host: {host}"));
     }
@@ -645,6 +648,9 @@ mod tests {
             "https://github.com.evil.com/x",
             "https://evilgithubusercontent.com/x",
             "https://..githubusercontent.com/x",
+            // User-content hosts never serve release assets.
+            "https://raw.githubusercontent.com/x",
+            "https://gist.githubusercontent.com/x",
             "https://github.com%2f@evil.com/x",
             "https://[::1]/x",
             "http://github.com/x",

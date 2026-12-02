@@ -39,6 +39,8 @@ pub enum FsOp {
     DeleteFile {
         path: PathBuf,
         content: Vec<u8>,
+        /// The file was owner-only: restore it owner-only too, never readable by others.
+        private: bool,
     },
 }
 

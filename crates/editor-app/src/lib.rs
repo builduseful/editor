@@ -7724,13 +7724,13 @@ impl EditorApp {
                     true
                 }
             }
-            FsOp::DeleteFile { path, content } => {
+            FsOp::DeleteFile { path, content, private } => {
                 if self.fs.stat(path).is_ok() {
                     self.show_toast("Cannot restore: file already exists", false, true);
                     false
                 } else if let Err(e) = self
                     .fs
-                    .write_atomic(path, false, &mut |w| w.write_all(content))
+                    .write_atomic(path, *private, &mut |w| w.write_all(content))
                 {
                     self.show_toast(format!("Restore failed: {e}"), false, true);
                     false
@@ -7812,7 +7812,7 @@ impl EditorApp {
                     true
                 }
             }
-            FsOp::DeleteFile { path, content } => {
+            FsOp::DeleteFile { path, content, .. } => {
                 let has_unsaved_edits = self
                     .working_set
                     .find_by_path(path)
@@ -7852,7 +7852,9 @@ impl EditorApp {
 
     fn execute_delete_path(&mut self, path: &Path, is_dir: bool, host: &mut dyn PlatformHost) {
         // Snapshot small single-file deletes (<= 256 KB) in memory so Gmail-style Undo works cleanly!
-        let snapshot: Option<Vec<u8>> = if !is_dir {
+        // Owner-only files (no group/other permission bits) are restored owner-only.
+        let private = self.fs.stat(path).is_ok_and(|s| s.mode != 0 && s.mode & 0o077 == 0);
+        let snapshot: Option<(Vec<u8>, bool)> = if !is_dir {
             self.fs
                 .open_read(path)
                 .ok()
@@ -7868,7 +7870,7 @@ impl EditorApp {
                         }
                     }
                     buf.truncate(got);
-                    Some(buf)
+                    Some((buf, private))
                 })
         } else {
             None
@@ -7884,10 +7886,11 @@ impl EditorApp {
                 self.close_buffers_under_path(path, host);
                 self.sidebar.invalidate_subtree(self.fs.as_ref(), path);
                 let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("item");
-                if let Some(content) = snapshot {
+                if let Some((content, private)) = snapshot {
                     let op = FsOp::DeleteFile {
                         path: path.to_path_buf(),
                         content,
+                        private,
                     };
                     let msg = op.done_label();
                     self.fs_undo.push(op);

@@ -7943,3 +7943,53 @@ fn hidden_window_schedules_no_ui_wakeups() {
     app.handle_event(InputEvent::WindowVisible(true), &mut raster, &mut host);
     assert!(app.next_wakeup_ms().is_some());
 }
+
+#[test]
+fn undoing_a_sidebar_delete_restores_owner_only_files_owner_only() {
+    use editor_os::StdFileSystem;
+    use editor_platform::{FileSystem, InputEvent, Key, Modifiers};
+
+    let base = std::env::temp_dir().join(format!("editor_undo_delete_mode_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&base).unwrap();
+    let base = std::fs::canonicalize(&base).unwrap();
+    let fs = Arc::new(StdFileSystem);
+    let secret = base.join(".netrc");
+    let plain = base.join("notes.txt");
+    // Created owner-only through the contract (0600 where the OS has permission bits).
+    fs.write_atomic(&secret, true, &mut |w| w.write_all(b"machine x password y\n")).unwrap();
+    fs.write_atomic(&plain, false, &mut |w| w.write_all(b"hello\n")).unwrap();
+    let mode = |p: &std::path::Path| fs.stat(p).unwrap().mode & 0o777;
+    let before = [(secret.clone(), mode(&secret)), (plain.clone(), mode(&plain))];
+
+    let mut app = EditorApp::new(fs.clone(), 1280, 800, 1.0);
+    let mut raster = BuiltinBitmapRasterizer;
+    let mut host = HeadlessHost::new();
+    app.open_folder(&base, &mut host);
+    for (path, original) in before {
+        app.sidebar.set_selected(Some(path.clone()));
+        let _ = app.execute_ipc(
+            &editor_platform::ipc::IpcCommand::Action("sidebar-delete".into()),
+            &mut raster,
+            &mut host,
+        );
+        assert!(app.confirm_modal.visible && app.confirm_modal.is_delete);
+        app.handle_event(
+            InputEvent::KeyDown { key: Key::Enter, mods: Modifiers::NONE, text: None },
+            &mut raster,
+            &mut host,
+        );
+        assert!(fs.stat(&path).is_err(), "{path:?} deleted");
+        let _ = app.execute_ipc(
+            &editor_platform::ipc::IpcCommand::Action("sidebar-undo".into()),
+            &mut raster,
+            &mut host,
+        );
+        assert!(fs.stat(&path).is_ok(), "{path:?} restored");
+        // An owner-only file comes back owner-only (never gains group/other bits).
+        if original != 0 && original & 0o077 == 0 {
+            assert_eq!(mode(&path), original, "{path:?}");
+        }
+    }
+    let _ = std::fs::remove_dir_all(&base);
+}

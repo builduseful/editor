@@ -28,6 +28,10 @@ single source of truth for `editor`, `editor-gui`, `Editor.app`, and GitHub Rele
 - The editor's private state folder is made owner-only again if its permissions were loosened (symlinks are never followed).
 - Links containing quotes, angle brackets, backslashes or backticks are refused before reaching the system's URL opener.
 - Session state and hot-exit backups are owner-only from the moment they are created (`0600` files, `0700` directories), instead of being tightened after writing.
+- **Opening an untrusted folder can no longer run its code through `git`:** the repository's config is read with Git's own grammar (line continuations, quoted section names, several headers per line, byte-order marks), so a hidden filter driver or include is always seen and the repository refused. Git is then pointed at exactly the repository that was checked, never one it finds on its own, and never fetches missing objects from a repository-chosen remote.
+- Saving over an existing file writes through an owner-only temporary, so the new contents of a private file (such as `~/.netrc`) are never briefly readable by other users.
+- Undoing a sidebar delete restores an owner-only file owner-only.
+- Updates are only downloaded from GitHub's release hosts, not its user-content hosts.
 - The CLI socket bounds how many requests can wait for the editor and no longer echoes unrecognised input back to the client.
 - Copy-on-write saves pass file paths to the system byte-for-byte, so names that are not valid UTF-8 are never mangled.
 

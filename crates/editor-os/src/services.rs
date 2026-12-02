@@ -34,6 +34,8 @@ impl Services for OsServices {
         cmd.env("GIT_OPTIONAL_LOCKS", "0")
             // Never prompt (credentials, SSH host keys): there is no terminal to answer.
             .env("GIT_TERMINAL_PROMPT", "0")
+            // Never fetch missing objects (partial clones) from a repo-chosen remote.
+            .env("GIT_NO_LAZY_FETCH", "1")
             .args(args)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())

@@ -258,8 +258,11 @@ impl FileSystem for StdFileSystem {
         let mut opts = OpenOptions::new();
         // `create_new` (O_EXCL) never follows a planted symlink at the temp name.
         opts.write(true).create_new(true);
+        // Owner-only until the write is complete: replacing a private file (`~/.netrc`) must
+        // never leave its new contents readable by other users, even briefly. Existing files
+        // get their own permissions back below; new non-private files keep the umask default.
         #[cfg(unix)]
-        if private {
+        if private || existing_perms.is_some() {
             use std::os::unix::fs::OpenOptionsExt;
             opts.mode(0o600);
         }
@@ -531,6 +534,38 @@ mod tests {
         }
         fs.remove_file(&file).unwrap();
         fs.remove_dir(&dir).unwrap();
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// Replacing a file never exposes its new contents through a more permissive temp: the
+    /// temp is owner-only while written, and the original mode is restored on the result.
+    #[cfg(unix)]
+    #[test]
+    fn replacing_a_file_writes_through_an_owner_only_temp_and_keeps_its_mode() {
+        use std::os::unix::fs::PermissionsExt;
+        let fs = StdFileSystem;
+        let root = std::env::temp_dir().join(format!("editor-temp-mode-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        for original in [0o600, 0o640, 0o644, 0o755] {
+            let file = root.join(format!("f{original:o}"));
+            std::fs::write(&file, "old").unwrap();
+            std::fs::set_permissions(&file, std::fs::Permissions::from_mode(original)).unwrap();
+            let dir = root.clone();
+            fs.write_atomic(&file, false, &mut |w| {
+                // Mid-write: the only other entry in the directory is our temp.
+                for e in std::fs::read_dir(&dir).unwrap().flatten() {
+                    if e.file_name().to_string_lossy().contains("editor-tmp") {
+                        assert_eq!(mode(&e.path()), 0o600, "temp for {original:o}");
+                    }
+                }
+                w.write_all(b"new")
+            })
+            .unwrap();
+            assert_eq!(std::fs::read(&file).unwrap(), b"new");
+            assert_eq!(mode(&file), original);
+        }
         std::fs::remove_dir_all(&root).unwrap();
     }
 

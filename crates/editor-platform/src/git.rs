@@ -382,9 +382,13 @@ const HARDENING_ARGS: [&str; 4] = ["-c", "core.fsmonitor=false", "-c", "core.unt
 /// repositories are unaffected; hostile ones simply get no Git decorations. Fails closed: a
 /// config file that exists but cannot be read in full counts as untrusted.
 pub fn repo_config_is_trusted(fs: &dyn FileSystem, workdir: &Path) -> bool {
-    let Some(repo) = discover_repo(fs, workdir) else {
-        return true;
-    };
+    // No repository we can see: never let Git go looking for one on its own.
+    discover_repo(fs, workdir).is_some_and(|repo| repo_is_trusted(fs, &repo))
+}
+
+/// [`repo_config_is_trusted`] for an already discovered repository. Git is then pointed at
+/// exactly this repository (see [`base_args`]), so what was checked is what Git reads.
+fn repo_is_trusted(fs: &dyn FileSystem, repo: &GitRepo) -> bool {
     let mut dirs = vec![repo.git_dir.clone()];
     match read_meta(fs, &repo.git_dir.join("commondir")) {
         Meta::Missing => {}
@@ -433,57 +437,208 @@ const LFS_FILTER_COMMANDS: [&str; 3] = [
     "git-lfs filter-process",
 ];
 
-fn config_text_is_trusted(text: &str) -> bool {
-    let mut section = String::new();
-    for raw in text.lines() {
-        let mut line = raw.trim();
-        if let Some(header) = line.strip_prefix('[') {
-            // Git allows a key on the same line as its section header: `[filter "x"] clean = y`.
-            let Some((name, rest)) = header.split_once(']') else {
-                return false; // malformed: refuse rather than guess what Git would parse
-            };
-            section = name.trim().to_ascii_lowercase();
-            if section.starts_with("include") {
-                return false;
-            }
-            line = rest.trim();
-        }
-        if !section.starts_with("filter") || line.is_empty() {
+/// One `section[.subsection].key = value` entry as Git itself reads it.
+struct ConfigEntry {
+    /// Lowercased section name (deprecated `[a.b]` headers keep the dot: `a.b`).
+    section: String,
+    /// Subsection exactly as written (case-sensitive), if quoted.
+    subsection: Option<String>,
+    /// Lowercased key.
+    key: String,
+    /// Value after Git's unquoting and escape processing (`None` for a bare boolean key).
+    value: Option<String>,
+}
+
+/// Parse a Git config file with Git's own grammar (`config.c`): headers with quoted
+/// subsections, keys on header lines, comments, quoting, escapes and backslash line
+/// continuation. Returns `None` for anything Git would reject or this parser does not fully
+/// understand, so callers can fail closed instead of guessing what Git would run.
+fn parse_git_config(text: &str) -> Option<Vec<ConfigEntry>> {
+    // Git skips a UTF-8 BOM and treats CRLF as LF.
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+    let b: Vec<u8> = text.bytes().filter(|&c| c != b'\r').collect();
+    let mut i = 0;
+    let mut entries = Vec::new();
+    let mut section: Option<(String, Option<String>)> = None;
+    let is_key_char = |c: u8| c.is_ascii_alphanumeric() || c == b'-';
+    while i < b.len() {
+        let c = b[i];
+        if c.is_ascii_whitespace() {
+            i += 1;
             continue;
         }
-        let (key, value) = line.split_once('=').unwrap_or((line, ""));
-        let key = key.trim().to_ascii_lowercase();
-        if matches!(key.as_str(), "clean" | "smudge" | "process") {
-            let value = value.trim();
-            let value = value
-                .strip_prefix('"')
-                .and_then(|v| v.strip_suffix('"'))
-                .unwrap_or(value);
-            if !LFS_FILTER_COMMANDS.contains(&value) {
-                return false;
+        if c == b'#' || c == b';' {
+            while i < b.len() && b[i] != b'\n' {
+                i += 1;
             }
+            continue;
         }
+        if c == b'[' {
+            i += 1;
+            let start = i;
+            while i < b.len() && (is_key_char(b[i]) || b[i] == b'.') {
+                i += 1;
+            }
+            let name = std::str::from_utf8(&b[start..i]).ok()?.to_ascii_lowercase();
+            let mut sub = None;
+            if i < b.len() && (b[i] == b' ' || b[i] == b'\t') {
+                while i < b.len() && (b[i] == b' ' || b[i] == b'\t') {
+                    i += 1;
+                }
+                if b.get(i) != Some(&b'"') {
+                    return None;
+                }
+                i += 1;
+                let mut raw = Vec::new();
+                loop {
+                    match *b.get(i)? {
+                        b'"' => break,
+                        b'\n' => return None,
+                        b'\\' => {
+                            i += 1;
+                            match *b.get(i)? {
+                                b'\n' => return None,
+                                other => raw.push(other),
+                            }
+                        }
+                        other => raw.push(other),
+                    }
+                    i += 1;
+                }
+                i += 1; // closing quote
+                sub = Some(String::from_utf8(raw).ok()?);
+            }
+            if b.get(i) != Some(&b']') || name.is_empty() {
+                return None;
+            }
+            i += 1;
+            section = Some((name, sub));
+            continue;
+        }
+        if !c.is_ascii_alphabetic() {
+            return None;
+        }
+        let (sec, sub) = section.clone()?; // a key before any section is an error in Git
+        let start = i;
+        while i < b.len() && is_key_char(b[i]) {
+            i += 1;
+        }
+        let key = std::str::from_utf8(&b[start..i]).ok()?.to_ascii_lowercase();
+        while i < b.len() && (b[i] == b' ' || b[i] == b'\t') {
+            i += 1;
+        }
+        let value = match b.get(i) {
+            None | Some(b'\n') => None,
+            Some(b'=') => {
+                i += 1;
+                let mut out = Vec::new();
+                // Internal unquoted whitespace is kept as written; leading and trailing is dropped.
+                let (mut quote, mut comment) = (false, false);
+                let mut pending: Vec<u8> = Vec::new();
+                loop {
+                    let Some(&ch) = b.get(i) else {
+                        if quote {
+                            return None;
+                        }
+                        break;
+                    };
+                    i += 1;
+                    if ch == b'\n' {
+                        if quote {
+                            return None;
+                        }
+                        break;
+                    }
+                    if comment {
+                        continue;
+                    }
+                    if ch.is_ascii_whitespace() && !quote {
+                        if !out.is_empty() {
+                            pending.push(ch);
+                        }
+                        continue;
+                    }
+                    if !quote && (ch == b'#' || ch == b';') {
+                        comment = true;
+                        continue;
+                    }
+                    out.append(&mut pending);
+                    match ch {
+                        b'\\' => {
+                            let esc = *b.get(i)?;
+                            i += 1;
+                            match esc {
+                                b'\n' => continue, // line continuation
+                                b't' => out.push(b'\t'),
+                                b'b' => out.push(8),
+                                b'n' => out.push(b'\n'),
+                                b'\\' | b'"' => out.push(esc),
+                                _ => return None,
+                            }
+                        }
+                        b'"' => quote = !quote,
+                        other => out.push(other),
+                    }
+                }
+                Some(String::from_utf8(out).ok()?)
+            }
+            Some(_) => return None,
+        };
+        entries.push(ConfigEntry { section: sec, subsection: sub, key, value });
     }
-    true
+    Some(entries)
+}
+
+/// Whether a repo-local config is safe to run `git status` / `git cat-file` under. Refuses
+/// includes (unscanned files), filter drivers other than Git LFS (they run on `status`), and
+/// partial-clone setups (missing objects would be fetched through a repo-chosen remote).
+fn config_text_is_trusted(text: &str) -> bool {
+    let Some(entries) = parse_git_config(text) else {
+        return false;
+    };
+    entries.iter().all(|e| {
+        // Deprecated `[filter.x]` headers name the section `filter.x`.
+        let base = e.section.split('.').next().unwrap_or("");
+        match (base, e.key.as_str()) {
+            ("include" | "includeif", _) => false,
+            ("filter", "clean" | "smudge" | "process") => {
+                e.subsection.is_some() || e.section.contains('.')
+            }
+            .then(|| {
+                e.value
+                    .as_deref()
+                    .is_some_and(|v| LFS_FILTER_COMMANDS.contains(&v))
+            })
+            .unwrap_or(false),
+            ("extensions", "partialclone") => false,
+            ("remote", "promisor") => false,
+            _ => true,
+        }
+    })
 }
 
 /// Largest `git status` output accepted (a huge untracked tree just loses decorations).
 pub const MAX_GIT_STATUS_BYTES: usize = 32 * 1024 * 1024;
 
 /// Arguments common to every `git` run: never take optional locks (so we never race the user's
-/// own commits over `.git/index.lock`) and neutralise repo-controlled program execution.
-fn base_args(workdir: &Path) -> Vec<OsString> {
+/// own commits over `.git/index.lock`), neutralise repo-controlled program execution, and name
+/// the repository explicitly. Without `--git-dir`, Git would do its own discovery and could
+/// skip an invalid `.git` to use an enclosing repository whose config was never checked.
+fn base_args(repo: &GitRepo) -> Vec<OsString> {
     let mut args: Vec<OsString> = vec!["--no-optional-locks".into()];
     args.extend(HARDENING_ARGS.iter().map(OsString::from));
-    args.push("-C".into());
-    args.push(workdir.as_os_str().to_owned());
+    let mut git_dir = OsString::from("--git-dir=");
+    git_dir.push(repo.git_dir.as_os_str());
+    let mut work_tree = OsString::from("--work-tree=");
+    work_tree.push(repo.workdir.as_os_str());
+    args.extend([git_dir, work_tree, "-C".into(), repo.workdir.as_os_str().to_owned()]);
     args
 }
 
 /// `git status --porcelain=v1 -z --untracked-files=normal --ignore-submodules=dirty`, limited to
-/// `scope` when it is a strict subdirectory of `workdir` (e.g. a monorepo package folder).
-pub fn status_args(fs: &dyn FileSystem, workdir: &Path, scope: Option<&Path>) -> Vec<OsString> {
-    let mut args = base_args(workdir);
+/// `scope` when it is a strict subdirectory of the repo (e.g. a monorepo package folder).
+pub fn status_args(fs: &dyn FileSystem, repo: &GitRepo, scope: Option<&Path>) -> Vec<OsString> {
+    let mut args = base_args(repo);
     args.extend(
         [
             "status",
@@ -494,7 +649,7 @@ pub fn status_args(fs: &dyn FileSystem, workdir: &Path, scope: Option<&Path>) ->
         ]
         .map(OsString::from),
     );
-    if let Some(rel_scope) = scope.and_then(|s| repo_relative_slash_path(fs, workdir, s)) {
+    if let Some(rel_scope) = scope.and_then(|s| repo_relative_slash_path(fs, &repo.workdir, s)) {
         args.push("--".into());
         args.push(rel_scope.into());
     }
@@ -502,9 +657,9 @@ pub fn status_args(fs: &dyn FileSystem, workdir: &Path, scope: Option<&Path>) ->
 }
 
 /// `git cat-file blob HEAD:<rel>` (unlike `show`, never applies textconv or filters).
-pub fn head_blob_args(fs: &dyn FileSystem, workdir: &Path, path: &Path) -> Option<Vec<OsString>> {
-    let rel = repo_relative_slash_path(fs, workdir, path)?;
-    let mut args = base_args(workdir);
+pub fn head_blob_args(fs: &dyn FileSystem, repo: &GitRepo, path: &Path) -> Option<Vec<OsString>> {
+    let rel = repo_relative_slash_path(fs, &repo.workdir, path)?;
+    let mut args = base_args(repo);
     args.extend(["cat-file".into(), "blob".into(), format!("HEAD:{rel}").into()]);
     Some(args)
 }
@@ -517,10 +672,8 @@ pub fn query_status(
     workdir: &Path,
     scope: Option<&Path>,
 ) -> Option<GitStatusMap> {
-    if !repo_config_is_trusted(fs, workdir) {
-        return None;
-    }
-    let out = services.git(&status_args(fs, workdir, scope), MAX_GIT_STATUS_BYTES)?;
+    let repo = discover_repo(fs, workdir).filter(|r| repo_is_trusted(fs, r))?;
+    let out = services.git(&status_args(fs, &repo, scope), MAX_GIT_STATUS_BYTES)?;
     Some(parse_porcelain_z(workdir, &out))
 }
 
@@ -532,10 +685,8 @@ pub fn read_head_file(
     workdir: &Path,
     path: &Path,
 ) -> Option<Vec<u8>> {
-    if !repo_config_is_trusted(fs, workdir) {
-        return None;
-    }
-    services.git(&head_blob_args(fs, workdir, path)?, MAX_GIT_HEAD_FILE_BYTES)
+    let repo = discover_repo(fs, workdir).filter(|r| repo_is_trusted(fs, r))?;
+    services.git(&head_blob_args(fs, &repo, path)?, MAX_GIT_HEAD_FILE_BYTES)
 }
 
 #[cfg(test)]
@@ -670,7 +821,28 @@ mod tests {
         // Regressions: a key on the header line, shell metacharacters after an LFS prefix,
         // quoted values and malformed headers.
         assert!(!config_text_is_trusted("[filter \"x\"] clean = evil\n"));
-        assert!(!config_text_is_trusted("[filter \"lfs\"]\n\tclean = git-lfs clean -- %f; evil\n"));
+        // `;` starts a comment, so Git runs exactly the LFS command here.
+        assert!(config_text_is_trusted("[filter \"lfs\"]\n\tclean = git-lfs clean -- %f; evil\n"));
+        assert!(!config_text_is_trusted("[filter \"lfs\"]\n\tclean = \"git-lfs clean -- %f; evil\"\n"));
+        // Bypasses of a line-based scan, each confirmed to run the command with real Git:
+        // backslash continuation hides a header, `]` inside a quoted subsection, deprecated
+        // `[filter.x]` headers, escapes and quotes splitting the value, comments and CRLF.
+        assert!(!config_text_is_trusted("[filter \"e\"]\n\tdummy = x\\\n[core]\n\tclean = touch p\n"));
+        assert!(!config_text_is_trusted("[filter \"]e\"] clean = touch p\n"));
+        assert!(!config_text_is_trusted("[filter.e]\n\tclean = touch p\n"));
+        assert!(!config_text_is_trusted("[core][filter \"e\"]\n\tclean = touch p\n"));
+        assert!(!config_text_is_trusted("\u{feff}[filter \"e\"]\n\tclean = touch p\n"));
+        assert!(!config_text_is_trusted("[core][include]\n\tpath = x\n"));
+        assert!(!config_text_is_trusted("[filter \"e\"]\n\tclean = git-lfs \"clean\" -- %f \\\n; x\n"));
+        assert!(!config_text_is_trusted("[filter \"e\"]\r\n\tclean = touch p\r\n"));
+        assert!(!config_text_is_trusted("[core]\n# [filter \"e\"]\n[filter \"e\"] # c\n\tclean = touch p\n"));
+        assert!(!config_text_is_trusted("[filter \"e\"]\n\tclean\n"));
+        assert!(!config_text_is_trusted("[extensions]\n\tpartialClone = origin\n"));
+        // Anything this parser does not fully understand is refused, never guessed at.
+        assert!(!config_text_is_trusted("[filter \"e\"\n"));
+        assert!(!config_text_is_trusted("[core]\n\tx = \"open\n"));
+        assert!(!config_text_is_trusted("[core]\n\tx = a\\q\n"));
+        assert!(!config_text_is_trusted("key = before-any-section\n"));
         assert!(!config_text_is_trusted("[filter \"lfs\"]\n\tclean = \"git-lfs x ; evil\"\n"));
         assert!(config_text_is_trusted("[filter \"lfs\"]\n\tclean = \"git-lfs clean -- %f\"\n"));
         assert!(!config_text_is_trusted("[include\n\tpath = x\n"));
@@ -722,14 +894,15 @@ mod tests {
     #[test]
     fn git_args_are_hardened_and_scoped() {
         let fs = crate::MemoryFileSystem::new();
-        let w = Path::new("/r");
+        let w = &GitRepo { workdir: PathBuf::from("/r"), git_dir: PathBuf::from("/r/.git") };
         let args = status_args(&fs, w, Some(Path::new("/r/pkg/a")));
         let s: Vec<_> = args.iter().map(|a| a.to_string_lossy().into_owned()).collect();
-        assert_eq!(&s[..6], ["--no-optional-locks", "-c", "core.fsmonitor=false", "-c", "core.untrackedCache=false", "-C"]);
-        assert_eq!(s[6], "/r");
+        assert_eq!(&s[..5], ["--no-optional-locks", "-c", "core.fsmonitor=false", "-c", "core.untrackedCache=false"]);
+        // Git is told exactly which repository to use: never its own discovery.
+        assert_eq!(&s[5..9], ["--git-dir=/r/.git", "--work-tree=/r", "-C", "/r"]);
         assert_eq!(&s[s.len() - 2..], ["--", "pkg/a"]);
         // Scope equal to or outside the workdir is never passed; `..` never reaches git.
-        assert!(!status_args(&fs, w, Some(w)).iter().any(|a| a == "--"));
+        assert!(!status_args(&fs, w, Some(&w.workdir)).iter().any(|a| a == "--"));
         assert_eq!(head_blob_args(&fs, w, Path::new("/r/../etc/passwd")), None);
         let blob = head_blob_args(&fs, w, Path::new("/r/src/main.rs")).unwrap();
         assert_eq!(blob.last().unwrap(), "HEAD:src/main.rs");
